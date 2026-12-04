@@ -506,6 +506,7 @@ struct TraceRecord {
     std::optional<std::uint64_t> tt_source_node_id;
     std::optional<std::uint8_t> rzone_transform;
     std::optional<RZoneCertificateId> rzone_certificate_id;
+    std::vector<RZoneMatch> rzone_additional_sources;
     std::optional<SearchAction> selected_action;
     std::vector<SearchAction> skipped_actions;
 };
@@ -551,6 +552,33 @@ TraceRecord parseTraceRecord(const Properties& properties,
     if (rzone_certificate_id != fields.end()) {
         record.rzone_certificate_id = parseUnsigned<RZoneCertificateId>(
             rzone_certificate_id->second, "rzone_certificate_id", path);
+    }
+    const auto additional = fields.find("rzone_additional_sources");
+    if (additional != fields.end()) {
+        std::istringstream tokens(additional->second);
+        std::unordered_set<std::uint64_t> seen;
+        std::string token;
+        while (tokens >> token) {
+            const auto colon = token.find(':');
+            if (colon == std::string::npos) {
+                fileFail(path, "additional RZone source must be certificate_id:transform");
+            }
+            const auto id = parseUnsigned<RZoneCertificateId>(
+                token.substr(0, colon), "additional RZone source ID", path);
+            const auto transform = parseUnsigned<unsigned>(
+                token.substr(colon + 1), "additional RZone source transform", path);
+            if (id == kNoRZoneCertificate || transform >= 8) {
+                fileFail(path, "invalid additional RZone source ID or transform");
+            }
+            const auto key = (static_cast<std::uint64_t>(id) << 3) | transform;
+            if (!seen.insert(key).second || record.rzone_additional_sources.size() >= 32) {
+                fileFail(path, "duplicate or excessive additional RZone sources");
+            }
+            record.rzone_additional_sources.push_back({id, static_cast<std::uint8_t>(transform)});
+        }
+        if (record.rzone_additional_sources.empty()) {
+            fileFail(path, "additional RZone source list is empty");
+        }
     }
     return record;
 }
@@ -1381,6 +1409,34 @@ private:
             fail(board, record.phase, "node has no valid solved_by classification");
         }
         recordRZoneSource(board, record, rzone_entry, children);
+        if (!record.rzone_additional_sources.empty()) {
+            if (record.phase != Phase::Environment || record.outcome != Outcome::Win ||
+                record.solved_by != SolvedBy::Backpropagation || !rzone_entry) {
+                fail(board, record.phase,
+                     "additional RZone sources require a proved Environment Win node");
+            }
+            for (const auto& additional : record.rzone_additional_sources) {
+                if (record.rzone_certificate_id == additional.id &&
+                    record.rzone_transform == additional.transform) {
+                    fail(board, record.phase, "additional RZone source duplicates selected proof");
+                }
+                TraceRecord source;
+                source.phase = record.phase;
+                source.outcome = record.outcome;
+                source.solved_by = record.solved_by;
+                source.rzone_certificate_id = additional.id;
+                source.rzone_transform = additional.transform;
+                const auto* entry = checkRZoneAnnotation(board, source);
+                if (entry->kind != RZoneStepKind::UniversalPlacement) {
+                    fail(board, record.phase,
+                         "additional RZone source must be a UniversalPlacement proof");
+                }
+                // Same board/phase, prefix, symmetry, and child-witness checks as
+                // the selected proof. Mark only after all children were verified;
+                // this never authorizes a forward reference from a child leaf.
+                recordRZoneSource(board, source, entry, children);
+            }
+        }
         recordExactSource(board, record, legal, implicit_node_id);
         return {
             record.outcome,

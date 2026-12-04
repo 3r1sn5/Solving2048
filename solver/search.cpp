@@ -180,6 +180,11 @@ void Solver::annotateRZone(
     trace.rzone_mask = certificate->mask;
     trace.rzone_masked_board = certificate->masked_board;
     trace.rzone_depth = certificate->depth;
+    auto& additional = trace.rzone_additional_sources;
+    additional.erase(std::remove_if(additional.begin(), additional.end(),
+        [&](const RZoneMatch& source) {
+            return source.id == id && source.transform == transform;
+        }), additional.end());
 }
 
 void Solver::createTerminalRZone(Board board, TraceNode& trace)
@@ -245,6 +250,7 @@ void Solver::liftEnvironmentRZone(Board board, TraceNode& trace)
         if (!id) continue;
         const RZoneCertificate* candidate = rzone_table_.find(*id);
         if (!candidate) continue;
+        trace.rzone_additional_sources.push_back({*id, transform});
         const unsigned candidate_cells = RZoneTable::countCells(candidate->mask);
         if (!best_id || candidate_cells < best_cells ||
             (candidate_cells == best_cells && candidate->depth < best_depth) ||
@@ -566,6 +572,7 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
     auto considerActiveParent = [&](RZoneCertificateId id, std::uint8_t transform) {
         const RZoneCertificate* candidate = rzone_table_.find(id);
         if (!candidate) return;
+        trace.rzone_additional_sources.push_back({id, transform});
         const unsigned candidate_cells = RZoneTable::countCells(candidate->mask);
         if (!active_parent_certificate || candidate_cells < active_parent_cells ||
             (candidate_cells == active_parent_cells &&

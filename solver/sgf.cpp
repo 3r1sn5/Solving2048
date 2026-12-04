@@ -30,6 +30,13 @@ std::string nodeComment(const TraceNode& node, const SgfMetadata* metadata)
         const std::uint8_t transform = node.rzone_transform.value_or(0);
         comment << "rzone_transform = " << static_cast<unsigned>(transform) << '\n';
     }
+    if (!node.rzone_additional_sources.empty()) {
+        comment << "rzone_additional_sources =";
+        for (const auto& source : node.rzone_additional_sources) {
+            comment << ' ' << source.id << ':' << static_cast<unsigned>(source.transform);
+        }
+        comment << '\n';
+    }
 
     if (!node.skipped_actions.empty()) {
         comment << "children_skipped_actions = ";

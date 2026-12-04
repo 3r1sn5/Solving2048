@@ -253,6 +253,37 @@ key、phase、outcome、children_total 與 witness 對 final TT snapshot 做實�
 所有先前 node id 到 board 的索引，因此不直接證明該 debug source id 指向同一盤面。
 
 
+8.1 Environment 節點的多份 RZone 來源
+--------------------------------------
+
+同一個 Environment 節點可能成功推導多份 UniversalPlacement RZone。所有成功候選仍
+照原本順序存入 RZone table；搜尋仍選用最小的候選，SGF 的 `rzone_certificate_id`
+與 `rzone_transform` 仍表示這份選用的證明。
+
+未選用的候選另外記錄在同一個節點的 comment，例如：
+
+    rzone_certificate_id = 3
+    rzone_transform = 0
+    rzone_additional_sources = 5:0 9:6
+
+額外來源的格式是以空白分隔的 `certificate_id:transform`，transform 範圍為 0–7。
+沒有額外候選的節點省略此欄位；不重複列出選用的 `(ID, transform)`。
+一般 Environment backup 與 active pruning 兩條產生候選的流程都必須記錄來源。
+CompactTrace 只在有額外來源時保存 count 及每份來源的 4-byte ID、1-byte transform，
+不增加一般節點的 retained payload。
+
+Checker 只允許已完成 back propagation 的 Environment Win 節點宣告額外來源：
+
+1. 先驗證全部合法放磚分支，不能以額外來源反過來授權尚未驗證的 child。
+2. 逐份檢查 bound RZone prefix、盤面、phase、symmetry 設定與 UniversalPlacement 類型。
+3. 確認該證明指定的 child ID 與 transform 確實出現在此節點已驗證的 children。
+4. 通過後才登記來源，供後續節點及後續 SGF 使用；不得 forward reference。
+
+重複、空白、格式錯誤的清單，或 cache leaf / Unknown / Loss 節點宣告來源，都會被拒絕。
+最終「每份 bound RZone certificate 都有來源」的稽核保持啟用。沒有此欄位的舊 SGF
+仍可驗證；但原本漏記候選來源的 SGF 仍會失敗，必須重新產生完整的搜尋紀錄。
+
+
 9. 驗證模式
 -----------
 

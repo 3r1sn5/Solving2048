@@ -7,7 +7,9 @@ namespace solver2048 {
 namespace {
 
 struct Encoder {
-    std::array<std::uint8_t, 256> bytes{};
+    // Optional scalar fields, skipped actions, and at most 32 placement sources.
+    // This is transient encoding space, not the retained size of each record.
+    std::array<std::uint8_t, 512> bytes{};
     std::size_t size = 0;
 
     template<class T> void put(T value)
@@ -137,6 +139,17 @@ void CompactTrace::seal(TraceNode& node)
     for (const auto& action : node.skipped_actions) {
         encoder.put<std::uint8_t>(byteField(action.sgfId()));
     }
+    if (!node.rzone_additional_sources.empty()) {
+        if (node.rzone_additional_sources.size() > 32) {
+            throw std::length_error("too many compact trace RZone sources");
+        }
+        flags |= 1u << bit;
+        encoder.put<std::uint8_t>(byteField(node.rzone_additional_sources.size()));
+        for (const auto& source : node.rzone_additional_sources) {
+            encoder.put<std::uint32_t>(source.id);
+            encoder.put<std::uint8_t>(source.transform);
+        }
+    }
     std::memcpy(encoder.bytes.data(), &flags, sizeof(flags));
     const std::uint64_t offset = bytes_.size();
     for (std::size_t i = 0; i < encoder.size; ++i) bytes_.push(encoder.bytes[i]);
@@ -146,6 +159,7 @@ void CompactTrace::seal(TraceNode& node)
     // its descendants or skipped-action array. All of those are now in the store.
     std::vector<std::unique_ptr<TraceNode>>().swap(node.children);
     std::vector<SearchAction>().swap(node.skipped_actions);
+    std::vector<RZoneMatch>().swap(node.rzone_additional_sources);
 }
 
 TraceNode CompactTrace::decode(std::uint64_t id) const
@@ -186,6 +200,14 @@ TraceNode CompactTrace::decode(std::uint64_t id) const
     decodeOptional<double>(decoder, flags, bit, node.selected_action_value);
     const auto count = decoder.get<std::uint8_t>();
     for (unsigned i = 0; i < count; ++i) node.skipped_actions.push_back(decodeAction(decoder.get<std::uint8_t>()));
+    if (flags & (1u << bit)) {
+        const auto sources = decoder.get<std::uint8_t>();
+        for (unsigned i = 0; i < sources; ++i) {
+            const auto source_id = decoder.get<std::uint32_t>();
+            const auto transform = decoder.get<std::uint8_t>();
+            node.rzone_additional_sources.push_back({source_id, transform});
+        }
+    }
     return node;
 }
 

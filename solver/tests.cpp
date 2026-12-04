@@ -3018,6 +3018,171 @@ struct TemporarySgf {
     std::filesystem::path path;
 };
 
+void testAdditionalRZoneSources()
+{
+    // Real mechanics, with a deterministic preference for the first child's
+    // Left move. This reproduces the two Environment candidates in 43 nodes,
+    // without requiring an N-tuple model.
+    class CandidateGame final : public Game {
+    public:
+        MechanicsGame mechanics{Board{0x2223000300020000ULL}};
+        Board fixedOpening() const override { return mechanics.fixedOpening(); }
+        bool hasWinningTile(Board b, unsigned tile) const override {
+            return mechanics.hasWinningTile(b, tile);
+        }
+        std::vector<SlideResult> legalSlides(Board b) const override {
+            return mechanics.legalSlides(b);
+        }
+        std::vector<PlacementResult> legalPlacements(Board b) const override {
+            return mechanics.legalPlacements(b);
+        }
+        double evaluateAfterstate(Board b) const override {
+            return b.raw == 0x0233000300020001ULL ? 1000 : 0;
+        }
+        std::array<unsigned, 16> tileValues(Board b) const override {
+            return mechanics.tileValues(b);
+        }
+    } game;
+    for (const bool active : {false, true}) {
+        SolverOptions options;
+        options.winning_tile = 16;
+        options.rzone_mode = RZoneMode::Lookup;
+        options.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+        options.use_rzone_symmetry = true;
+        options.rzone_active_pruning = active;
+        Solver solver(game, options);
+        auto result = solver.solve(Phase::Environment);
+        check(result.outcome == Outcome::Win &&
+                  result.statistics.combinedNodes() == (active ? 5 : 43),
+              "recording extra RZone sources must not change search");
+        TemporarySgf sgf, rz;
+        const auto snapshot = RzFile::save(rz.path, solver);
+        const auto proofs = RzProofTable::load(rz.path);
+        const auto no_tt = ProofTable::empty(16);
+        SgfMetadata metadata;
+        metadata.opening = game.tileValues(game.fixedOpening());
+        metadata.winning_tile = 16;
+        metadata.rzone_mode = RZoneMode::Lookup;
+        metadata.use_rzone_symmetry = true;
+        metadata.rzone_active_pruning = active;
+        metadata.rz_format_version = RzFile::kFormatVersion;
+        metadata.rz_semantics_version = RzFile::kSemanticsVersion;
+        metadata.rz_prefix_record_count = snapshot.record_count;
+        metadata.rz_prefix_checksum = snapshot.payload_checksum;
+        metadata.statistics = result.statistics;
+        SgfWriter::write(sgf.path, result, metadata);
+        const auto verified = solver2048::verifySgfProof(
+            sgf.path, solver2048::readProofManifest(sgf.path), no_tt, &proofs);
+        check(verified.statistics.rzone_records_cross_checked == snapshot.record_count,
+              "every published candidate must have a verified source");
+        if (active) continue;
+
+        check(snapshot.record_count == 5 && result.root->rzone_certificate_id == 3 &&
+                  result.root->rzone_additional_sources.size() == 1 &&
+                  result.root->rzone_additional_sources[0].id == 5 &&
+                  result.root->rzone_additional_sources[0].transform == 0,
+              "selected proof #3 must retain unused candidate #5 as an additional source");
+        const std::string original = readFile(sgf.path);
+        const std::string annotation = "rzone_additional_sources = 5:0\n";
+        const auto at = original.find(annotation);
+        check(at != std::string::npos, "compact SGF lost additional source");
+        TemporarySgf expanded;
+        result = expandTraceForInspection(std::move(result));
+        SgfWriter::write(expanded.path, *result.root, metadata);
+        check(readFile(expanded.path) == original,
+              "compact and expanded SGF must preserve the same additional sources");
+
+        auto rejected = [&](const std::string& text, const std::string& reason,
+                            const RzProofTable& table) {
+            TemporarySgf bad;
+            { std::ofstream out(bad.path); out << text; }
+            try {
+                (void)solver2048::verifySgfProof(
+                    bad.path, solver2048::readProofManifest(bad.path), no_tt, &table);
+            } catch (const std::exception& error) {
+                check(std::string(error.what()).find(reason) != std::string::npos,
+                      "additional source expected '" + reason + "', got: " +
+                          std::string(error.what()));
+                return;
+            }
+            fail("invalid additional RZone source was accepted");
+        };
+        auto replaced = [&](const std::string& field) {
+            auto text = original;
+            text.replace(at, annotation.size(), field);
+            return text;
+        };
+        rejected(replaced(""), "no verified source", proofs);
+        rejected(replaced("rzone_additional_sources = 6:0\n"), "outside the SGF-bound prefix", proofs);
+        rejected(replaced("rzone_additional_sources = 5:1\n"), "does not match", proofs);
+        rejected(replaced("rzone_additional_sources = 2:0\n"), "does not match", proofs);
+        rejected(replaced("rzone_additional_sources = 3:" +
+                          std::to_string(*result.root->rzone_transform) + "\n"),
+                 "duplicates selected", proofs);
+        rejected(replaced("rzone_additional_sources = 5:0 5:0\n"), "duplicate or excessive", proofs);
+        for (const auto* invalid : {"0:0", "5:8", "5", "5:", "5:0:0", ""}) {
+            checkThrows([&] {
+                TemporarySgf bad;
+                { std::ofstream out(bad.path);
+                  out << replaced(std::string("rzone_additional_sources = ") + invalid + "\n"); }
+                (void)solver2048::verifySgfProof(
+                    bad.path, solver2048::readProofManifest(bad.path), no_tt, &proofs);
+            }, "malformed source token must be rejected");
+        }
+        // A cache leaf may reference an earlier source, but cannot create one.
+        auto forged_leaf = replaced("");
+        const auto leaf = forged_leaf.find("solved_by = RZONE_TT\n");
+        check(leaf != std::string::npos, "fixture must contain an RZone leaf");
+        forged_leaf.insert(leaf, annotation);
+        rejected(forged_leaf, "require a proved Environment Win", proofs);
+
+        // A later opening can use the previously unselected proof, but not before
+        // its source SGF has been verified.
+        TraceNode reused;
+        reused.phase = Phase::Environment;
+        reused.outcome = Outcome::Win;
+        reused.solved_by = SolvedBy::RZoneTable;
+        reused.rzone_certificate_id = 5;
+        reused.rzone_transform = 0;
+        auto reused_metadata = metadata;
+        reused_metadata.load_rz = true;
+        reused_metadata.statistics = {};
+        reused_metadata.statistics.rzone.loaded_certificates = snapshot.record_count;
+        TemporarySgf later;
+        SgfWriter::write(later.path, reused, reused_metadata);
+        const auto sequence = solver2048::verifySgfProofSequence(
+            {sgf.path, later.path}, no_tt, &proofs);
+        check(sequence.openings.size() == 2 &&
+                  sequence.openings[1].root_outcome == Outcome::Win,
+              "additional source must be available to later openings");
+        checkThrows([&] {
+            (void)solver2048::verifySgfProofSequence({later.path, sgf.path}, no_tt, &proofs);
+        }, "additional source must not authorize a forward reference");
+
+        // A valid RZ matching the parent is still insufficient if its specific
+        // Player proof is not among this node's recorded children.
+        RZoneTable extended(game, 16);
+        RzFile::load(rz.path, extended);
+        const Board player{game.fixedOpening().raw | 1};
+        const auto slides = game.legalSlides(player);
+        const auto down = std::find_if(slides.begin(), slides.end(), [](const auto& move) {
+            return move.direction == Direction::Down;
+        });
+        check(down != slides.end(), "missing Down witness");
+        const auto terminal = extended.createTerminal(down->afterstate, Phase::Environment);
+        const auto fixed = extended.liftFixedSlide(player, Direction::Down, *terminal);
+        const auto other = extended.liftUniversalPlacement(game.fixedOpening(), *fixed);
+        check(other && *other > 5, "missing alternate derivation");
+        const auto extended_snapshot = RzFile::save(rz.path, extended);
+        const auto extended_proofs = RzProofTable::load(rz.path);
+        result.root->rzone_additional_sources.push_back({*other, 0});
+        metadata.rz_prefix_record_count = extended_snapshot.record_count;
+        metadata.rz_prefix_checksum = extended_snapshot.payload_checksum;
+        SgfWriter::write(expanded.path, *result.root, metadata);
+        rejected(readFile(expanded.path), "does not contain its certificate child", extended_proofs);
+    }
+}
+
 void testArbitraryInitialStates()
 {
     const auto opening = solver2048::parseOpeningSpec("32@0,32@1,8@5");
@@ -3432,6 +3597,11 @@ void testCompactTraceRoundTrip()
             node.skipped_actions.push_back(action);
             skipped.push_back(action.sgfId());
         }
+        std::vector<RZoneMatch> sources;
+        for (unsigned j = 0; j < i % 33; ++j) {
+            sources.push_back({UINT32_MAX - j, static_cast<std::uint8_t>(j % 8)});
+        }
+        node.rzone_additional_sources = sources;
         store.seal(node);
         auto decoded = store.decode(i);
 #define TRACE_EQUAL(field) check(node.field == decoded.field, "compact round trip: " #field)
@@ -3453,6 +3623,14 @@ void testCompactTraceRoundTrip()
         check(skipped.size() == decoded.skipped_actions.size(), "compact skipped count changed");
         for (unsigned j = 0; j < skipped.size(); ++j) {
             check(skipped[j] == decoded.skipped_actions[j].sgfId(), "compact skipped order changed");
+        }
+        check(node.rzone_additional_sources.empty() &&
+                  decoded.rzone_additional_sources.size() == sources.size(),
+              "compact source payload must round-trip and release the work vector");
+        for (unsigned j = 0; j < sources.size(); ++j) {
+            check(decoded.rzone_additional_sources[j].id == sources[j].id &&
+                      decoded.rzone_additional_sources[j].transform == sources[j].transform,
+                  "compact RZone source ID or transform changed");
         }
         checkThrows([&] { store.seal(node); }, "double sealing must fail");
     }
@@ -3526,6 +3704,7 @@ int main()
         {"RZone certificate lifts and replay-free lookup", testRZoneCertificateLiftsAndLookup},
         {"full-board placement fallback and independent validation", testFullBoardPlacementFallback},
         {"RZone improved trimming and completion interactions", testImprovedRZoneTrimming},
+        {"additional Environment RZone sources and strict provenance", testAdditionalRZoneSources},
         {"RZone active pruning covers Environment siblings",
          testRZoneActivePruningCoversEnvironmentSiblings},
         {"D4 canonicalization and action transforms", testD4CanonicalizationAndActionTransforms},

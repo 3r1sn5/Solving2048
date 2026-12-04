@@ -89,6 +89,9 @@ struct TraceNode {
     std::optional<std::uint16_t> rzone_mask;
     std::optional<std::uint64_t> rzone_masked_board;
     std::optional<unsigned> rzone_depth;
+    // Other Environment proofs derived here, distinct from the selected proof.
+    // Publication into the RZone table requires retaining their SGF provenance.
+    std::vector<RZoneMatch> rzone_additional_sources;
     std::optional<SearchAction> incoming_action;
     std::optional<int> reward;
     std::optional<double> afterstate_value;
