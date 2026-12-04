@@ -81,7 +81,7 @@ CommandLine parseCommandLine(int argc, char** argv)
     bool batch_requested = false;
     for (int index = 1; index < argc; ++index) {
         const std::string option = argv[index];
-        const bool takes_value = option == "--config" || option == "--winning-tile" ||
+        const bool takes_value = option == "--config" || option == "--initial-phase" || option == "--winning-tile" ||
                                  option == "--node-limit" || option == "--progress-interval" ||
                                  option == "--network" || option == "--model" || option == "--sgf" ||
                                  option == "--opening" || option == "--openings-file" ||
@@ -124,6 +124,8 @@ CommandLine parseCommandLine(int argc, char** argv)
 
         if (option == "--config") {
             (void)nextValue();
+        } else if (option == "--initial-phase") {
+            command.settings.initial_phase = parseInitialPhase(nextValue());
         } else if (option == "--winning-tile") {
             const std::uint64_t value = parseUnsigned(nextValue(), "--winning-tile");
             if (value > 32768) throw std::invalid_argument("--winning-tile exceeds the board encoding");
@@ -227,6 +229,11 @@ CommandLine parseCommandLine(int argc, char** argv)
         }
         std::unordered_set<std::uint64_t> seen;
         for (const auto& opening : command.batch_openings) {
+            auto root_settings = command.settings;
+            root_settings.opening = opening;
+            root_settings.sgf_path = command.output_directory / "root.sgf";
+            normalizeSolverConfig(root_settings, false);
+            validateSolverConfig(root_settings);
             if (!seen.insert(boardFromTiles(opening).raw).second) {
                 throw std::invalid_argument("batch opening list contains a duplicate");
             }
@@ -251,9 +258,10 @@ void printHelp(const char* program)
 {
     std::cout
         << "Usage: " << program << " [options]\n\n"
-        << "First-version fixed-opening adversarial 2048 solver.\n\n"
+        << "Adversarial 2048 solver with explicit initial board and phase.\n\n"
         << "Options:\n"
         << "  --config PATH          Configuration file (default: " << config::kDefaultConfigPath << ")\n"
+        << "  --initial-phase PHASE  player (default) or environment\n"
         << "  --winning-tile N       Override target tile from cfg\n"
         << "  --node-limit N         Override combined visited-node limit; 0 is unlimited\n"
         << "  --progress-interval N  Print progress every N visited nodes; 0 disables\n"
@@ -431,7 +439,8 @@ int runBatch(const CommandLine& command)
                     *manifest.rz_semantics_version != RzFile::kSemanticsVersion)) {
                 throw std::invalid_argument("seed RZone semantics must match the current writer");
             }
-            prior_openings.insert(manifest.root_board.raw);
+            if (manifest.root_phase == settings.initial_phase)
+                prior_openings.insert(manifest.root_board.raw);
             seed_final = std::move(manifest);
         }
         if (tt_enabled && (!seed_final || !seed_final->hasArtifactBinding())) {
@@ -533,7 +542,7 @@ int runBatch(const CommandLine& command)
             }
         }
 
-        SearchResult result = solver->solve();
+        SearchResult result = solver->solve(settings.initial_phase);
         const double elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - opening_started).count();
         const bool final_opening = index + 1 == command.batch_openings.size();
@@ -572,6 +581,7 @@ int runBatch(const CommandLine& command)
         SgfWriter::write(sgf_path, result, metadata);
 
         status << "opening=" << index + 1
+               << " phase=" << (settings.initial_phase == Phase::Player ? "player" : "environment")
                << " spec=" << formatOpening(opening)
                << " outcome=" << outcomeName(result.outcome)
                << " visited=" << result.statistics.combinedNodes()
@@ -670,7 +680,7 @@ int main(int argc, char** argv)
         const SolverOptions options = solverOptions(settings);
 
         std::cout << "configuration: " << command.config_path.string() << '\n';
-        std::cout << "fixed opening (Player to move):\n";
+        std::cout << "initial board (" << phaseName(settings.initial_phase) << " to move):\n";
         printBoard(game.tileValues(game.fixedOpening()));
         std::cout << "opening: " << formatOpening(settings.opening) << '\n'
                   << "winning tile: " << settings.winning_tile << '\n'
@@ -768,7 +778,7 @@ int main(int argc, char** argv)
         }
 
         started = std::chrono::steady_clock::now();
-        SearchResult result = solver.solve();
+        SearchResult result = solver.solve(settings.initial_phase);
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
         std::optional<TtFileSummary> saved_tt;

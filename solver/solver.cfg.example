@@ -17,6 +17,7 @@ load_rz=false
 save_rz=true
 rz_path=result/RZ/8_RZ.rz
 opening=2@0,2@1
+initial_phase=player
 network=4x6patt
 model_path=models/4x6patt.w
 sgf_path=result/RZ/8_RZ.sgf

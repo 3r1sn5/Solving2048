@@ -2,6 +2,7 @@
 #include "compact_trace.h"
 #include "config.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -271,12 +272,17 @@ void SgfWriter::writeTrace(const std::filesystem::path& output_path,
     std::vector<SearchAction> opening_actions;
     for (std::size_t position = 0; position < metadata.opening.size(); ++position) {
         const unsigned tile = metadata.opening[position];
-        if (tile == 0) continue;
+        if (tile != 2 && tile != 4) continue;
         opening_actions.push_back(SearchAction::placement(static_cast<int>(position), tile));
     }
-    if (opening_actions.size() != 2) {
-        throw std::invalid_argument("SGF fixed opening requires exactly two tile placements");
-    }
+    // Keep the original two-placement prefix for legacy Player openings.
+    // Arbitrary boards are setup state, never encoded as fictitious game moves.
+    const Board initial_board = boardFromTiles(metadata.opening);
+    if (initial_board.raw == 0) throw std::invalid_argument("SGF opening cannot be empty");
+    const bool legacy_opening = root.phase == Phase::Player && opening_actions.size() == 2 &&
+        std::all_of(metadata.opening.begin(), metadata.opening.end(), [](unsigned tile) {
+            return tile == 0 || tile == 2 || tile == 4;
+        });
     if (!output_path.parent_path().empty()) {
         std::error_code directory_error;
         std::filesystem::create_directories(output_path.parent_path(), directory_error);
@@ -292,7 +298,13 @@ void SgfWriter::writeTrace(const std::filesystem::path& output_path,
         if (!output) throw std::runtime_error("cannot open temporary SGF file: " + temporary_path.string());
 
         output << "(;FF[4]CA[UTF-8]SZ[4]AP[Solving2048:1]";
-        for (std::size_t index = 0; index < opening_actions.size(); ++index) {
+        if (!legacy_opening) {
+            output << "IB[" << std::hex << std::setw(16) << std::setfill('0')
+                   << initial_board.raw << std::dec << "]IP["
+                   << (root.phase == Phase::Player ? "player" : "environment")
+                   << "]C[" << escapeValue(nodeComment(root, &metadata)) << ']';
+        }
+        for (std::size_t index = 0; legacy_opening && index < opening_actions.size(); ++index) {
             output << ";W[" << opening_actions[index].sgfId() << ']';
             if (index + 1 == opening_actions.size()) {
                 output << "C[" << escapeValue(nodeComment(root, &metadata)) << ']';

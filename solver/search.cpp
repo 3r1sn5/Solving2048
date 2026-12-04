@@ -128,7 +128,7 @@ void Solver::adoptPersistentProofs(Solver& completed)
         ? 0 : rzone_table_.radix_nodes_.size() - 1;
 }
 
-SearchResult Solver::solve()
+SearchResult Solver::solve(Phase initial_phase)
 {
     if (solve_started_) throw std::logic_error("a Solver instance can only solve once");
     solve_started_ = true;
@@ -138,11 +138,13 @@ SearchResult Solver::solve()
     next_trace_id_ = 0;
     compact_trace_ = std::make_shared<CompactTrace>();
     auto root = std::make_unique<TraceNode>();
-    root->phase = Phase::Player;
+    root->phase = initial_phase;
     root->dfs_order = 0;
 
     SearchResult result;
-    result.outcome = solvePlayer(game_.fixedOpening(), *root);
+    result.outcome = initial_phase == Phase::Player
+        ? solvePlayer(game_.fixedOpening(), *root)
+        : solveEnvironment(game_.fixedOpening(), *root);
     statistics_.rzone = rzone_table_.statistics();
     if (root->selected_action && root->selected_action->kind == SearchAction::Kind::Slide) {
         result.root_action = root->selected_action->direction;

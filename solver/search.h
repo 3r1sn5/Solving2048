@@ -178,7 +178,7 @@ public:
     // become persistent sources because their trace-local IDs belong to the
     // earlier SGF.
     void adoptPersistentProofs(Solver& completed);
-    SearchResult solve();
+    SearchResult solve(Phase initial_phase = Phase::Player);
 
 private:
     friend class RzFile;

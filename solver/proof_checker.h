@@ -44,6 +44,7 @@ private:
 struct ProofManifest {
     std::array<unsigned, 16> opening{};
     Board root_board;
+    Phase root_phase = Phase::Player;
     Outcome root_outcome = Outcome::Unknown;
     unsigned winning_tile = 0;
     std::uint64_t node_limit = 0;

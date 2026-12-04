@@ -3018,6 +3018,138 @@ struct TemporarySgf {
     std::filesystem::path path;
 };
 
+void testArbitraryInitialStates()
+{
+    const auto opening = solver2048::parseOpeningSpec("32@0,32@1,8@5");
+    check(opening[0] == 32 && opening[1] == 32 && opening[5] == 8,
+          "arbitrary opening tiles must parse");
+    for (const auto* invalid : {"", "0@0", "3@0", "65536@0", "2@16", "2@0,4@0", "2@0,"}) {
+        checkThrows([&] { (void)solver2048::parseOpeningSpec(invalid); },
+                    "invalid initial board must be rejected");
+    }
+    TemporaryConfigFile cfg(validConfigText() + "initial_phase=environment\n");
+    auto config = solver2048::loadSolverConfig(cfg.path);
+    check(config.initial_phase == Phase::Environment, "cfg phase must parse");
+    check(solver2048::loadSolverConfig(TemporaryConfigFile(validConfigText()).path).initial_phase ==
+              Phase::Player, "old cfg must default to Player");
+    checkThrows([] { (void)solver2048::parseInitialPhase("unknown"); }, "invalid phase accepted");
+    config.opening.fill(2);
+    config.winning_tile = 64;
+    checkThrows([&] { solver2048::validateSolverConfig(config); },
+                "full nonterminal Environment board accepted");
+
+    for (const auto phase : {Phase::Player, Phase::Environment}) {
+        for (const bool use_rz : {false, true}) {
+            MechanicsGame game(solver2048::boardFromTiles(opening));
+            SolverOptions options{64, 10000, 0, true, true};
+            options.rzone_mode = use_rz ? RZoneMode::Lookup : RZoneMode::Disabled;
+            options.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+            options.use_rzone_symmetry = true;
+            Solver solver(game, options);
+            const auto result = expandTraceForInspection(solver.solve(phase));
+            check(result.outcome == Outcome::Win && result.root->phase == phase,
+                  "arbitrary board must solve to 64 in its requested phase");
+            if (phase == Phase::Environment) {
+                check(!result.root_action && result.root->children_total == 26,
+                      "Environment root must account for both tiles in all 13 empty cells");
+                check(result.root->children.front()->incoming_action->kind == SearchAction::Kind::Placement,
+                      "first real edge must be an Environment placement");
+            }
+            TemporarySgf sgf, tt, rz;
+            const auto tt_summary = TtFile::save(tt.path, solver);
+            SgfMetadata metadata;
+            metadata.opening = opening;
+            metadata.winning_tile = 64;
+            metadata.use_transposition_table = true;
+            metadata.use_tt_symmetry = true;
+            metadata.tt_format_version = TtFile::kFormatVersion;
+            metadata.tt_payload_checksum = tt_summary.payload_checksum;
+            metadata.tt_file_size = tt_summary.file_size;
+            metadata.tt_player_records = tt_summary.player_entries;
+            metadata.tt_environment_records = tt_summary.environment_entries;
+            std::optional<RzProofTable> rz_table;
+            if (use_rz) {
+                const auto summary = RzFile::save(rz.path, solver);
+                metadata.rzone_mode = RZoneMode::Lookup;
+                metadata.use_rzone_symmetry = true;
+                metadata.rz_format_version = RzFile::kFormatVersion;
+                metadata.rz_semantics_version = RzFile::kSemanticsVersion;
+                metadata.rz_prefix_record_count = summary.record_count;
+                metadata.rz_prefix_checksum = summary.payload_checksum;
+                rz_table = RzProofTable::load(rz.path);
+            }
+            SgfWriter::write(sgf.path, result, metadata);
+            const auto manifest = solver2048::readProofManifest(sgf.path);
+            check(manifest.opening == opening && manifest.root_phase == phase,
+                  "explicit SGF setup round trip mismatch");
+            const auto table = ProofTable::load(tt.path);
+            const auto* rz_ptr = rz_table ? &*rz_table : nullptr;
+            check(solver2048::verifySgfProof(sgf.path, manifest, table, rz_ptr).root_outcome == Outcome::Win,
+                  "SGF proof must verify from arbitrary initial state");
+            check(solver2048::verifyRootProof(manifest, table, rz_ptr).root_outcome == Outcome::Win,
+                  "logical TT proof must use initial phase");
+            if (phase == Phase::Environment && !use_rz) {
+                const auto original = readFile(sgf.path);
+                for (const auto& replacement : {std::string("IP[player]"), std::string("IP[invalid]"), std::string()}) {
+                    auto corrupt = original;
+                    corrupt.replace(corrupt.find("IP[environment]"), 15, replacement);
+                    TemporarySgf bad;
+                    std::ofstream(bad.path) << corrupt;
+                    checkThrows([&] {
+                        auto claim = solver2048::readProofManifest(bad.path);
+                        (void)solver2048::verifySgfProof(bad.path, claim, table);
+                    }, "missing or incorrect root phase must not verify");
+                }
+                auto corrupt = original;
+                const auto begin = corrupt.find("IB[") + 3;
+                corrupt.replace(begin, 16, "0000000000000011");
+                TemporarySgf bad;
+                std::ofstream(bad.path) << corrupt;
+                checkThrows([&] {
+                    auto claim = solver2048::readProofManifest(bad.path);
+                    (void)solver2048::verifySgfProof(bad.path, claim, table);
+                }, "tampered initial board must not verify");
+            }
+        }
+    }
+
+    // A full checkerboard of 8/16 has no legal slide. Removing its corner
+    // gives an Environment state where either placement immediately loses.
+    std::array<unsigned, 16> dead{};
+    for (unsigned pos = 0; pos < 16; ++pos) dead[pos] = (pos / 4 + pos % 4) % 2 ? 16 : 8;
+    for (const auto phase : {Phase::Player, Phase::Environment}) {
+        auto initial = dead;
+        if (phase == Phase::Environment) initial[0] = 0;
+        MechanicsGame game(solver2048::boardFromTiles(initial));
+        Solver solver(game, SolverOptions{64, 100, 0, false});
+        const auto result = expandTraceForInspection(solver.solve(phase));
+        check(result.outcome == Outcome::Loss, "dead initial state must lose");
+        SgfMetadata metadata;
+        metadata.opening = initial;
+        metadata.winning_tile = 64;
+        TemporarySgf sgf;
+        SgfWriter::write(sgf.path, result, metadata);
+        const auto manifest = solver2048::readProofManifest(sgf.path);
+        check(solver2048::verifySgfProof(sgf.path, manifest, ProofTable::empty(64)).root_outcome == Outcome::Loss,
+              "no-TT Loss proof must verify for either root phase");
+    }
+    MechanicsGame game(solver2048::boardFromTiles(opening));
+    Solver limited(game, SolverOptions{64, 1, 0, false});
+    const auto unknown = expandTraceForInspection(limited.solve(Phase::Environment));
+    check(unknown.outcome == Outcome::Unknown && unknown.statistics.environment_nodes == 1 &&
+              unknown.statistics.player_nodes == 26 && unknown.statistics.node_limit_cutoffs == 26,
+          "Environment node limit must record every attempted placement as Unknown");
+    TemporarySgf sgf;
+    SgfMetadata metadata;
+    metadata.opening = opening;
+    metadata.winning_tile = 64;
+    metadata.node_limit = 1;
+    SgfWriter::write(sgf.path, unknown, metadata);
+    checkThrows([&] {
+        (void)solver2048::verifySgfProof(sgf.path, solver2048::readProofManifest(sgf.path), ProofTable::empty(64));
+    }, "Unknown root must never be accepted as a proof");
+}
+
 void testSgfActionEncodingEscapingAndOrder()
 {
     const std::array<Direction, 4> directions = {
@@ -3409,6 +3541,7 @@ int main()
         {"persistent RZone round trip and max-cell indexing",
          testPersistentRzRoundTripAndMaxCellIndexing},
         {"RZone phase indexes, growth, reload, and move", testRZonePhaseIndexesAndRelocation},
+        {"arbitrary initial boards and phases", testArbitraryInitialStates},
         {"RZone index cross-opening handoff", testRZoneIndexCrossOpeningHandoff},
         {"persistent RZone compatibility and corruption rejection",
          testPersistentRzRejectsIncompatibleAndCorruptFiles},

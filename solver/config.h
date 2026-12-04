@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rzone.h"
+#include "search.h"
 
 #include <array>
 #include <cstdint>
@@ -29,6 +29,7 @@ struct SolverConfig {
     bool save_rz = false;
     std::filesystem::path rz_path;
     std::array<unsigned, 16> opening{};
+    Phase initial_phase = Phase::Player;
     std::string network;
     std::string model_path;
     std::filesystem::path sgf_path;
@@ -48,6 +49,7 @@ void validateSolverConfig(
     bool require_single_run_fields = true);
 // Disable dependent options when their cache is off (TT normalization is batch-only).
 void normalizeSolverConfig(SolverConfig& config, bool require_single_run_fields = true);
+Phase parseInitialPhase(const std::string& value);
 std::array<unsigned, 16> parseOpeningSpec(const std::string& value);
 std::vector<std::array<unsigned, 16>> loadOpeningsFile(
     const std::filesystem::path& path);

@@ -93,8 +93,8 @@ std::array<unsigned, 16> parseOpening(const std::string& value,
         if (position >= opening.size()) {
             throw configError(path, line, "opening position must be in [0, 15]");
         }
-        if (tile != 2 && tile != 4) {
-            throw configError(path, line, "first-version opening tiles must be 2 or 4");
+        if (tile < 2 || tile > 32768 || (tile & (tile - 1)) != 0) {
+            throw configError(path, line, "opening tiles must be powers of two in [2, 32768]");
         }
         if (occupied[position]) {
             throw configError(path, line,
@@ -104,8 +104,8 @@ std::array<unsigned, 16> parseOpening(const std::string& value,
         opening[position] = static_cast<unsigned>(tile);
         ++count;
     }
-    if (count != 2) {
-        throw configError(path, line, "first-version fixed opening requires exactly two tiles");
+    if (count == 0) {
+        throw configError(path, line, "opening requires at least one tile");
     }
     return opening;
 }
@@ -160,14 +160,17 @@ void validateSolverConfig(const SolverConfig& value, bool require_single_run_fie
         std::size_t opening_tiles = 0;
         for (const unsigned tile : value.opening) {
             if (tile == 0) continue;
-            if (tile != 2 && tile != 4) {
-                throw std::invalid_argument("first-version opening tiles must be 2 or 4");
+            if (tile < 2 || tile > 32768 || (tile & (tile - 1)) != 0) {
+                throw std::invalid_argument("opening tiles must be powers of two in [2, 32768]");
             }
             ++opening_tiles;
         }
-        if (opening_tiles != 2) {
-            throw std::invalid_argument(
-                "first-version fixed opening requires exactly two tiles");
+        if (opening_tiles == 0) {
+            throw std::invalid_argument("opening requires at least one tile");
+        }
+        if (value.initial_phase == Phase::Environment && opening_tiles == 16 &&
+            !boardHasWinningTile(boardFromTiles(value.opening), value.winning_tile)) {
+            throw std::invalid_argument("Environment opening requires an empty cell");
         }
         if (value.sgf_path.empty()) throw std::invalid_argument("sgf_path cannot be empty");
     }
@@ -203,11 +206,13 @@ SolverConfig loadSolverConfig(
         "save_rz",
         "rz_path",
         "opening",
+        "initial_phase",
         "network",
         "model_path",
         "sgf_path",
     };
     static const std::unordered_set<std::string> optional = {
+        "initial_phase",
         // Added after the original strict cfg format. Keep older experiment
         // files usable; absent keys retain their SolverConfig defaults.
         "rzone_active_pruning",
@@ -280,6 +285,12 @@ SolverConfig loadSolverConfig(
             result.save_rz = parseBool(value, path, line_number, key);
         } else if (key == "rz_path") {
             result.rz_path = value;
+        } else if (key == "initial_phase") {
+            try {
+                result.initial_phase = parseInitialPhase(value);
+            } catch (const std::exception& error) {
+                throw configError(path, line_number, error.what());
+            }
         } else if (key == "opening") {
             result.opening = parseOpening(value, path, line_number);
         } else if (key == "network") {
@@ -325,6 +336,13 @@ std::string formatOpening(const std::array<unsigned, 16>& opening)
         first = false;
     }
     return formatted.str();
+}
+
+Phase parseInitialPhase(const std::string& value)
+{
+    if (value == "player") return Phase::Player;
+    if (value == "environment") return Phase::Environment;
+    throw std::invalid_argument("initial_phase requires player or environment");
 }
 
 std::array<unsigned, 16> parseOpeningSpec(const std::string& value)

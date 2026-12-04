@@ -361,6 +361,53 @@ SearchAction decodeSgfAction(const std::string& text, const std::filesystem::pat
     }
 }
 
+// Both readers consume exactly the setup prefix and leave the parser at the
+// first real search edge. IB is the 16-digit hexadecimal packed board (cell 0
+// in the low nibble); IP identifies the side to move in that setup state.
+struct InitialState {
+    std::array<unsigned, 16> opening{};
+    Phase phase = Phase::Player;
+    Properties trace_properties;
+    std::string legacy_opening_spec;
+};
+
+InitialState readInitialState(SgfPrefixParser& parser, const Properties& header,
+                              const std::filesystem::path& path)
+{
+    InitialState state;
+    if (header.count("IB") || header.count("IP")) {
+        const std::string raw = singleProperty(header, "IB", path);
+        if (raw.size() != 16 || !std::all_of(raw.begin(), raw.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0;
+            })) {
+            fileFail(path, "IB must contain exactly 16 hexadecimal board digits");
+        }
+        const Board board{std::stoull(raw, nullptr, 16)};
+        if (board.raw == 0) fileFail(path, "initial board cannot be empty");
+        state.opening = boardTileValues(board);
+        const std::string phase = singleProperty(header, "IP", path);
+        if (phase == "player") state.phase = Phase::Player;
+        else if (phase == "environment") state.phase = Phase::Environment;
+        else fileFail(path, "IP must be player or environment");
+        if (header.count("B") || header.count("W")) {
+            fileFail(path, "initial setup cannot also contain a move");
+        }
+        state.trace_properties = header;
+    } else {
+        const Properties first_opening = parser.readNode();
+        state.trace_properties = parser.readNode();
+        const SearchAction first = decodeSgfAction(singleProperty(first_opening, "W", path), path);
+        const SearchAction second = decodeSgfAction(singleProperty(state.trace_properties, "W", path), path);
+        if (first.position == second.position) fileFail(path, "fixed-opening placements overlap");
+        state.opening[first.position] = first.tile;
+        state.opening[second.position] = second.tile;
+        state.legacy_opening_spec = std::to_string(first.tile) + '@' +
+            std::to_string(first.position) + ',' + std::to_string(second.tile) + '@' +
+            std::to_string(second.position);
+    }
+    return state;
+}
+
 Outcome parseOutcome(const std::string& text, const std::filesystem::path& path)
 {
     if (text == "WIN") return Outcome::Win;
@@ -789,14 +836,14 @@ public:
 
     TraceVerificationStatistics verify(const Properties& root_properties)
     {
-        const TraceRecord root = parseTraceRecord(root_properties, path_, Phase::Player);
+        const TraceRecord root = parseTraceRecord(root_properties, path_, manifest_.root_phase);
         const TraceNodeSummary summary = verifyNode(manifest_.root_board, root, 0);
         if (summary.outcome != manifest_.root_outcome) {
-            fail(manifest_.root_board, Phase::Player,
+            fail(manifest_.root_board, manifest_.root_phase,
                  "root trace outcome does not match the SGF manifest");
         }
         if (summary.outcome == Outcome::Unknown) {
-            fail(manifest_.root_board, Phase::Player,
+            fail(manifest_.root_board, manifest_.root_phase,
                  "Unknown is not an exact root proof outcome");
         }
         statistics_.verified_exact_states = verified_states_.size();
@@ -1514,19 +1561,14 @@ ProofManifest readProofManifest(const std::filesystem::path& sgf_path)
         fileFail(sgf_path, "SGF board size must be 4");
     }
 
-    const Properties first_opening = parser.readNode();
-    const Properties second_opening = parser.readNode();
-    const SearchAction first = decodeSgfAction(singleProperty(first_opening, "W", sgf_path), sgf_path);
-    const SearchAction second = decodeSgfAction(singleProperty(second_opening, "W", sgf_path), sgf_path);
-    if (first.position == second.position) fileFail(sgf_path, "fixed-opening placements overlap");
-
+    const InitialState initial = readInitialState(parser, root_properties, sgf_path);
     ProofManifest manifest;
-    manifest.opening[first.position] = first.tile;
-    manifest.opening[second.position] = second.tile;
+    manifest.opening = initial.opening;
+    manifest.root_phase = initial.phase;
     manifest.root_board = boardFromTiles(manifest.opening);
 
     const auto fields = parseCommentFields(
-        singleProperty(second_opening, "C", sgf_path), sgf_path);
+        singleProperty(initial.trace_properties, "C", sgf_path), sgf_path);
     manifest.root_outcome = parseOutcome(requiredField(fields, "solver_status", sgf_path), sgf_path);
     manifest.winning_tile = parseUnsigned<unsigned>(
         requiredField(fields, "winning_tile", sgf_path), "winning_tile", sgf_path);
@@ -1572,10 +1614,7 @@ ProofManifest readProofManifest(const std::filesystem::path& sgf_path)
     }
     const auto fixed_opening = fields.find("fixed_opening");
     if (fixed_opening != fields.end()) {
-        std::ostringstream expected;
-        expected << first.tile << '@' << first.position << ','
-                 << second.tile << '@' << second.position;
-        if (fixed_opening->second != expected.str()) {
+        if (fixed_opening->second != initial.legacy_opening_spec) {
             fileFail(sgf_path, "SGF fixed_opening metadata does not match its opening actions");
         }
     }
@@ -1635,7 +1674,7 @@ ProofVerificationResult verifyRootProof(const ProofManifest& manifest,
     result.root_outcome = manifest.root_outcome;
     result.artifact_binding_verified = artifact_binding_verified;
     result.rzone_artifact_binding_verified = rzone_artifact_binding_verified;
-    result.statistics = verifier.verify(manifest.root_board, Phase::Player, manifest.root_outcome);
+    result.statistics = verifier.verify(manifest.root_board, manifest.root_phase, manifest.root_outcome);
     return result;
 }
 
@@ -1721,18 +1760,11 @@ SgfProofVerificationResult verifySgfAgainstPriorSources(
         fileFail(sgf_path, "unsupported SGF header");
     }
 
-    const Properties first_opening = parser.readNode();
-    const Properties root_properties = parser.readNode();
-    const SearchAction first = decodeSgfAction(
-        singleProperty(first_opening, "W", sgf_path), sgf_path);
-    const SearchAction second = decodeSgfAction(
-        singleProperty(root_properties, "W", sgf_path), sgf_path);
-    std::array<unsigned, 16> opening{};
-    if (first.position == second.position) fileFail(sgf_path, "fixed-opening placements overlap");
-    opening[first.position] = first.tile;
-    opening[second.position] = second.tile;
-    if (opening != manifest.opening || boardFromTiles(opening) != manifest.root_board) {
-        fileFail(sgf_path, "fixed opening differs from the parsed proof manifest");
+    const InitialState initial = readInitialState(parser, header, sgf_path);
+    if (initial.opening != manifest.opening ||
+        boardFromTiles(initial.opening) != manifest.root_board ||
+        initial.phase != manifest.root_phase) {
+        fileFail(sgf_path, "initial state differs from the parsed proof manifest");
     }
 
     TraceVerifier verifier(
@@ -1743,7 +1775,7 @@ SgfProofVerificationResult verifySgfAgainstPriorSources(
         rzone_artifact_binding_verified ? rzone_table : nullptr,
         rzone_maximum_id,
         prior_sources);
-    TraceVerificationStatistics statistics = verifier.verify(root_properties);
+    TraceVerificationStatistics statistics = verifier.verify(initial.trace_properties);
     parser.expect(')');
     parser.expectEnd();
 

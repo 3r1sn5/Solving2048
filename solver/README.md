@@ -1,4 +1,4 @@
-# Fixed-opening 2048 Solver
+# Adversarial 2048 Solver
 
 This directory contains the first brute-force AND-OR DFS solver described in
 `../solver.txt`.
@@ -563,6 +563,17 @@ solver/proof_checker --sequence result/target32-multi/proof_sequence.txt
 
 The original no-argument/config-driven single-opening mode is unchanged.
 
+
+## Arbitrary initial boards and phases
+
+`opening` accepts 1–16 nonzero power-of-two tiles (2 through 32768).
+`initial_phase=player` is the default; use `environment` when the board is an
+immediate slide result that still needs a placement. `--initial-phase` overrides
+this setting for all roots in a native batch. General initial states use SGF
+`IB[packed-board-hex]IP[player|environment]`; the checker reads both this setup
+and the legacy two-placement prefix. Existing viewers may only understand the
+legacy prefix.
+
 ## Proof checker
 
 Build the first logical proof checker with:
@@ -758,7 +769,7 @@ TT on or off midway through an existing sequence is rejected.
 RZ seed bindings must use the current writer semantics (v3); legacy snapshots
 remain usable in single runs but are not migrated by this continuation option.
 The loaded snapshots must match the final seed SGF's artifact bindings. An
-opening already present in the seed is rejected; list only the remaining ones.
+opening with the same board and phase already present in the seed is rejected; list only the remaining ones.
 `--verify` checks the entire combined sequence, including all seed SGFs, against
 the final snapshots. Seed compatibility checks alone do not reverify its proof.
 Without `--seed-sequence`, batch still starts from empty tables; single-run
