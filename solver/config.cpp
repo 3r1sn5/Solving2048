@@ -182,6 +182,10 @@ void validateSolverConfig(const SolverConfig& value, bool require_single_run_fie
     if (value.rzone_max_cells == 0 || value.rzone_max_cells > 16) {
         throw std::invalid_argument("rzone_max_cells must be in [1, 16]");
     }
+    if (value.use_rzone && value.rzone_lookup_policy == RZoneLookupPolicy::NTuple &&
+        (!value.use_rzone_symmetry || value.winning_tile > 2048)) {
+        throw std::invalid_argument("nTuple requires use_rzone_symmetry=true and winning_tile <= 2048");
+    }
     if (value.rzone_active_pruning && !value.use_rzone) {
         throw std::invalid_argument("rzone_active_pruning=true requires use_rzone=true");
     }
@@ -245,6 +249,7 @@ SolverConfig loadSolverConfig(
         "use_rzone_symmetry",
         "rzone_max_cells",
         "rzone_active_pruning",
+        "rzone_lookup_policy",
         "rzone_trimming",
         "rzone_full_board_placement_fallback",
         "load_rz",
@@ -267,6 +272,7 @@ SolverConfig loadSolverConfig(
         // Added after the original strict cfg format. Keep older experiment
         // files usable; absent keys retain their SolverConfig defaults.
         "rzone_active_pruning",
+        "rzone_lookup_policy",
         "rzone_trimming",
         "rzone_full_board_placement_fallback",
     };
@@ -318,6 +324,10 @@ SolverConfig loadSolverConfig(
             result.use_rzone = parseBool(value, path, line_number, key);
         } else if (key == "use_rzone_symmetry") {
             result.use_rzone_symmetry = parseBool(value, path, line_number, key);
+        } else if (key == "rzone_lookup_policy") {
+            if (value == "radix") result.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+            else if (value == "nTuple") result.rzone_lookup_policy = RZoneLookupPolicy::NTuple;
+            else throw configError(path, line_number, "rzone_lookup_policy requires radix or nTuple");
         } else if (key == "rzone_max_cells") {
             const std::uint64_t parsed = parseUnsigned(value, path, line_number, key);
             if (parsed > std::numeric_limits<unsigned>::max()) {

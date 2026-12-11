@@ -65,6 +65,11 @@ RZoneTable::RZoneTable(const Game& game,
     if (max_cells_ == 0 || max_cells_ > kBoardCells) {
         throw std::invalid_argument("RZone max cells must be in [1, 16]");
     }
+    if (lookup_policy_ == RZoneLookupPolicy::NTuple) {
+        if (!use_symmetry_ || winning_tile_ > 2048)
+            throw std::invalid_argument("nTuple RZone lookup requires symmetry and winning_tile <= 2048");
+        max_cells_ = std::min(max_cells_, RZoneNTupleIndex::max_cells_supported);
+    }
 }
 
 std::uint64_t RZoneTable::maskedBoard(Board board, std::uint16_t mask)
@@ -155,7 +160,7 @@ std::vector<RZoneCertificateId>& RZoneTable::patternIds(
 std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certificate)
 {
     if (!certificate.validated || certificate.mask == 0 ||
-        countCells(certificate.mask) > max_cells_ || certificate.depth == 0) {
+        !canIndex(certificate) || certificate.depth == 0) {
         return std::nullopt;
     }
 
@@ -173,7 +178,7 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
     certificate.id = static_cast<RZoneCertificateId>(certificates_.size() + 1);
     certificates_.push_back(certificate);
     ids.push_back(certificate.id);
-    indexRadixCertificate(certificate);
+    indexCertificate(certificate);
     ++statistics_.patterns_stored;
     return certificate.id;
 }
@@ -238,8 +243,12 @@ RZoneTable::RadixNodeId RZoneTable::insertRadixNode(
     return id;
 }
 
-void RZoneTable::indexRadixCertificate(const RZoneCertificate& certificate)
+void RZoneTable::indexCertificate(const RZoneCertificate& certificate)
 {
+    if (lookup_policy_ == RZoneLookupPolicy::NTuple) {
+        indexNTuple(certificate);
+        return;
+    }
     if (lookup_policy_ != RZoneLookupPolicy::RadixTree) return;
     if (radix_nodes_.empty()) radix_nodes_.emplace_back();
     auto& root = radix_roots_[phaseIndex(certificate.phase)][countCells(certificate.mask)];
@@ -562,6 +571,7 @@ std::optional<RZoneMatch> RZoneTable::lookup(Board board, Phase phase)
             : transformBoard(board, static_cast<std::uint8_t>(transform));
     }
     statistics_.lookup_transforms_tested += transform_count;
+    if (lookup_policy_ == RZoneLookupPolicy::NTuple) return lookupNTuple(candidates, phase);
     if (lookup_policy_ == RZoneLookupPolicy::RadixTree) {
         return lookupRadix(candidates, transform_count, phase);
     }
@@ -762,6 +772,7 @@ const char* rzoneLookupPolicyName(RZoneLookupPolicy policy)
         case RZoneLookupPolicy::FullScan: return "full_scan";
         case RZoneLookupPolicy::SmallestFirst: return "smallest_first";
         case RZoneLookupPolicy::RadixTree: return "radix_tree";
+        case RZoneLookupPolicy::NTuple: return "nTuple";
     }
     return "full_scan";
 }

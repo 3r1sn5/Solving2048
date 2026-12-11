@@ -1006,6 +1006,15 @@ void testSolverConfigParsingAndValidation()
     checkThrows([&] { (void)solver2048::loadSolverConfig(unknown.path); },
                 "unknown cfg keys must be rejected");
 
+    check(legacy_config.rzone_lookup_policy == RZoneLookupPolicy::RadixTree,
+          "omitting the lookup policy must select radix");
+    for (const auto* policy : {"radix", "nTuple"}) {
+        TemporaryConfigFile file(validConfigText() + "rzone_lookup_policy=" + policy + "\n");
+        const auto cfg = solver2048::loadSolverConfig(file.path);
+        const bool ntuple = std::string(policy) == "nTuple";
+        check(cfg.rzone_lookup_policy == (ntuple ? RZoneLookupPolicy::NTuple : RZoneLookupPolicy::RadixTree)
+              && cfg.effectiveRZoneMaxCells() == (ntuple ? 8u : 12u), "incorrect RZone policy or cell limit");
+    }
     for (const auto* obsolete : {"rzone_mode=lookup\n", "rzone_lookup_policy=radix_tree\n"}) {
         TemporaryConfigFile removed_option(validConfigText() + obsolete);
         checkThrows([&] { (void)solver2048::loadSolverConfig(removed_option.path); },
@@ -1611,6 +1620,24 @@ void testPersistentRzRoundTripAndMaxCellIndexing()
                   tiles({{0, 8}, {1, 8}, {8, 4}}),
                   Phase::Player),
           "independent proof-checker RZone reader rejected or changed a valid snapshot");
+
+    // Rebuild the static index from a legacy three-record DAG. The reference
+    // verifies the witness orientation, including ties on symmetric shapes.
+    RZoneTable tuple(game, 16, 3, RZoneLookupPolicy::NTuple, true);
+    RZoneTable radix(game, 16, 3, RZoneLookupPolicy::RadixTree, true);
+    RzFile::load(snapshot.path, tuple);
+    RzFile::load(snapshot.path, radix);
+    for (const Board query : {tiles({{0, 16}}), tiles({{0, 8}, {1, 8}}), tiles({{0, 4096}})}) {
+        for (unsigned t = 0; t < 8; ++t) {
+            for (Phase phase : {Phase::Player, Phase::Environment}) {
+                const auto board = solver2048::transformBoard(query, t);
+                const auto a = tuple.lookup(board, phase);
+                const auto b = radix.lookup(board, phase);
+                check(bool(a) == bool(b) && (!a || (a->id == b->id && a->transform == b->transform)),
+                      "static lookup must preserve phase, certificate and symmetry witness");
+            }
+        }
+    }
 
     RZoneTable loaded(game, 16, 16);
     const RzFileSummary loaded_summary = RzFile::load(snapshot.path, loaded);

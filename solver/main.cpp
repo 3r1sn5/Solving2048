@@ -311,9 +311,9 @@ SolverOptions solverOptions(const SolverConfig& settings)
     options.use_transposition_table = settings.use_transposition_table;
     options.use_tt_symmetry = settings.use_tt_symmetry;
     options.rzone_mode = settings.use_rzone ? RZoneMode::Lookup : RZoneMode::Disabled;
-    options.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+    options.rzone_lookup_policy = settings.rzone_lookup_policy;
     options.use_rzone_symmetry = settings.use_rzone_symmetry;
-    options.rzone_max_cells = settings.rzone_max_cells;
+    options.rzone_max_cells = settings.effectiveRZoneMaxCells();
     options.rzone_active_pruning = settings.rzone_active_pruning;
     options.rzone_trimming = settings.rzone_trimming;
     options.rzone_full_board_placement_fallback = settings.rzone_full_board_placement_fallback;
@@ -363,9 +363,9 @@ SgfMetadata batchSgfMetadata(
     metadata.use_transposition_table = settings.use_transposition_table;
     metadata.use_tt_symmetry = settings.use_tt_symmetry;
     metadata.rzone_mode = settings.use_rzone ? RZoneMode::Lookup : RZoneMode::Disabled;
-    metadata.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+    metadata.rzone_lookup_policy = settings.rzone_lookup_policy;
     metadata.use_rzone_symmetry = settings.use_rzone_symmetry;
-    metadata.rzone_max_cells = settings.rzone_max_cells;
+    metadata.rzone_max_cells = settings.effectiveRZoneMaxCells();
     metadata.rzone_active_pruning = settings.rzone_active_pruning;
     metadata.rzone_trimming = settings.rzone_trimming;
     metadata.rzone_full_board_placement_fallback = settings.rzone_full_board_placement_fallback;
@@ -700,10 +700,10 @@ int main(int argc, char** argv)
                   << "TT file: " << settings.tt_path.string() << '\n'
                   << "RZone: " << (settings.use_rzone ? "enabled" : "disabled") << '\n'
                   << "RZone lookup policy: "
-                  << rzoneLookupPolicyName(RZoneLookupPolicy::RadixTree) << '\n'
+                  << rzoneLookupPolicyName(settings.rzone_lookup_policy) << '\n'
                   << "RZone symmetry lookup: "
                   << (settings.use_rzone_symmetry ? "enabled" : "disabled") << '\n'
-                  << "RZone max cells: " << settings.rzone_max_cells << '\n'
+                  << "RZone max cells: " << settings.effectiveRZoneMaxCells() << '\n'
                   << "persistent RZone load: "
                   << (settings.load_rz ? "enabled" : "disabled") << '\n'
                   << "persistent RZone save: "
@@ -810,9 +810,9 @@ int main(int argc, char** argv)
         metadata.use_transposition_table = settings.use_transposition_table;
         metadata.use_tt_symmetry = settings.use_tt_symmetry;
         metadata.rzone_mode = settings.use_rzone ? RZoneMode::Lookup : RZoneMode::Disabled;
-        metadata.rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
+        metadata.rzone_lookup_policy = settings.rzone_lookup_policy;
         metadata.use_rzone_symmetry = settings.use_rzone_symmetry;
-        metadata.rzone_max_cells = settings.rzone_max_cells;
+        metadata.rzone_max_cells = settings.effectiveRZoneMaxCells();
         metadata.rzone_active_pruning = settings.rzone_active_pruning;
         metadata.rzone_trimming = settings.rzone_trimming;
         metadata.rzone_full_board_placement_fallback = settings.rzone_full_board_placement_fallback;

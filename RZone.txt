@@ -328,14 +328,15 @@ subset hash 或 inverted fact index。索引最佳化不可改變最後的 exact
 12. Config
 ----------
 
-一般執行只保留 RZone 開關：
+RZone 開關與查表設定
 
     use_rzone = true | false
+    rzone_lookup_policy = radix | nTuple
 
-- `true`：生成並查詢 RZone，查找方式固定使用 `radix_tree`。
+- `true`：生成並查詢 RZone，預設使用 radix tree。
 - `false`：不生成或查詢 RZone，也停用 RZone active pruning 與 snapshot 讀寫。
-- `rzone_mode` 與 `rzone_lookup_policy` 不再是 cfg 或 CLI 選項。
-- 內部 `RZoneMode::Generate` 與三種 `RZoneLookupPolicy` 保留供測試比較。
+- `nTuple` 使用靜態 bit table，只索引最多 8 格的連通 RZ，需開啟 RZone symmetry，目標 tile 最大為 2048。
+- 內部 `RZoneMode::Generate` 與參考用的 lookup policy 保留供測試比較。
 - SGF 仍記錄實際 mode/policy，供驗證與 viewer 追溯。
 
 其他初期 config：

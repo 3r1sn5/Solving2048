@@ -8,6 +8,8 @@ load_tt=false
 save_tt=true
 tt_path=result/RZ/8_RZ.tt
 use_rzone=true
+# radix (default) or nTuple (static, connected zones up to 8 cells).
+rzone_lookup_policy=radix
 use_rzone_symmetry=true
 rzone_max_cells=16
 rzone_active_pruning=false

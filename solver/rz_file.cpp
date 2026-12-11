@@ -692,10 +692,9 @@ RzFileSummary RzFile::load(const std::filesystem::path& path, RZoneTable& table)
     table.statistics_ = {};
     for (const RZoneCertificate& certificate : certificates) {
         table.certificates_.push_back(certificate);
-        const unsigned cells = RZoneTable::countCells(certificate.mask);
-        if (cells > table.max_cells_) continue;
+        if (!table.canIndex(certificate)) continue;
         table.patternIds(certificate).push_back(certificate.id);
-        table.indexRadixCertificate(certificate);
+        table.indexCertificate(certificate);
     }
     table.statistics_.loaded_certificates = certificates.size();
     return {record_count, checksum, file_size};

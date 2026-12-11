@@ -170,6 +170,7 @@ load_tt=false
 save_tt=true
 tt_path=result/RZ/8_RZ.tt
 use_rzone=true
+rzone_lookup_policy=radix
 use_rzone_symmetry=true
 rzone_max_cells=16
 rzone_active_pruning=false
@@ -358,15 +359,18 @@ and successful lift constructions whose masks were reduced (before interning).
 
 `use_rzone=true` enables certificate generation and lookup; `use_rzone=false`
 disables both, including active pruning and RZone snapshot loading/saving.
-The CLI overrides are `--rzone` and `--no-rzone`. The lookup policy is fixed to
-`radix_tree` for normal solves. Remove the old `rzone_mode` and
-`rzone_lookup_policy` cfg keys; they and their CLI overrides are no longer accepted.
+The CLI overrides are `--rzone` and `--no-rzone`. The optional cfg key `rzone_lookup_policy` accepts `radix` (default) or `nTuple`.
+The static n-tuple index requires `use_rzone_symmetry=true` and a winning tile
+up to 2048. It uses connected masks up to `min(rzone_max_cells, 8)`. With eight
+cells, the two phase bitmaps together take 20.56 GiB plus certificate storage.
+Each bitmap encodes ranks 0 through 11. Loading an existing snapshot preserves
+all validated certificates and indexes only patterns representable by the selected policy.
+Batch openings reuse the index with their certificates.
 SGFs still record the effective mode and policy for proof/viewer compatibility.
 
 The internal `RZoneMode::Generate` remains available to C++ tests. It derives
 certificates without looking them up, allowing tests to measure generation
-without changing the baseline search. Internal tests also retain all three
-lookup policies and compare their results.
+without changing the baseline search. Internal tests also exercise the reference lookup policies.
 
 With RZone enabled, the solver checks the in-memory RZone table before the exact TT. A
 matching partial board pattern returns a Win proof leaf without replay and
@@ -425,7 +429,7 @@ The internal `SmallestFirst` policy remains available as a test reference.
 
 Use `solver/tools/run_radix_experiment.py` to run a fresh-cache experiment with
 an explicit binary, model, target, and new output directory. This tool now uses
-the fixed radix policy and no longer accepts `--policy`. It records
+the default radix policy and no longer accepts `--policy`. It records
 search wall time separately from process wall time, `/usr/bin/time` resource
 usage, binary/model hashes, and TT/RZ/normalized-SGF hashes. Pass `--checker` to
 independently verify the resulting proof. `--node-limit 0` is a full solve.

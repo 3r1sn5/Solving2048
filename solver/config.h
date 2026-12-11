@@ -2,6 +2,7 @@
 
 #include "search.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -23,7 +24,12 @@ struct SolverConfig {
     std::filesystem::path tt_path;
     bool use_rzone = false;
     bool use_rzone_symmetry = false;
+    RZoneLookupPolicy rzone_lookup_policy = RZoneLookupPolicy::RadixTree;
     unsigned rzone_max_cells = 16;
+    unsigned effectiveRZoneMaxCells() const {
+        return use_rzone && rzone_lookup_policy == RZoneLookupPolicy::NTuple
+            ? std::min(rzone_max_cells, RZoneNTupleIndex::max_cells_supported) : rzone_max_cells;
+    }
     bool rzone_active_pruning = false;
     bool rzone_trimming = true;
     bool rzone_full_board_placement_fallback = true;

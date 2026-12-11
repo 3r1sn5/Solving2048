@@ -1,11 +1,13 @@
 #pragma once
 
 #include "game_api.h"
+#include "rzone_ntuple.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -33,6 +35,7 @@ enum class RZoneLookupPolicy {
     FullScan,
     SmallestFirst,
     RadixTree,
+    NTuple,
 };
 
 using RZoneCertificateId = std::uint32_t;
@@ -187,7 +190,12 @@ private:
         unsigned split = 16;
     };
 
-    void indexRadixCertificate(const RZoneCertificate& certificate);
+    bool canIndex(const RZoneCertificate& certificate) const;
+    void prepareNTuple();
+    void indexCertificate(const RZoneCertificate& certificate);
+    void indexNTuple(const RZoneCertificate& certificate);
+    std::optional<RZoneMatch> lookupNTuple(const std::array<Board, 8>& candidates, Phase phase);
+    std::unique_ptr<RZoneNTupleIndex> ntuple_;
     RadixNodeId makeRadixNode(const RZoneCertificate& certificate, unsigned split);
     RadixNodeId insertRadixNode(RadixNodeId node, const RZoneCertificate& certificate);
     void searchRadixNode(RadixNodeId node, Board board, std::uint8_t transform,

@@ -18,7 +18,7 @@ TREE_VIEWER_STD ?= c++2a
 BUILD_SETTINGS ?= bin/.build-settings.json
 # Shared implementations; the command-line entry points stay separate.
 GAME_SOURCES := solver/game_api.cpp 2048.cpp
-SOLVER_CORE_SOURCES := solver/config.cpp solver/rzone.cpp solver/rz_file.cpp \
+SOLVER_CORE_SOURCES := solver/config.cpp solver/rzone.cpp solver/rzone_ntuple.cpp solver/rz_file.cpp \
  solver/search.cpp solver/compact_trace.cpp solver/sgf.cpp solver/tt_file.cpp \
  solver/proof_sequence.cpp solver/proof_checker.cpp solver/rz_proof_file.cpp \
  solver/pcn.cpp proof_cost/inference.cpp $(GAME_SOURCES)

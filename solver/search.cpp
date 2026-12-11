@@ -60,7 +60,7 @@ Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progres
       rzone_table_(game,
                    options.winning_tile,
                    options.rzone_max_cells,
-                   options.rzone_lookup_policy,
+                   options.rzone_mode == RZoneMode::Disabled ? RZoneLookupPolicy::FullScan : options.rzone_lookup_policy,
                    options.use_rzone_symmetry,
                    options.rzone_trimming,
                    options.rzone_full_board_placement_fallback)
@@ -121,6 +121,7 @@ void Solver::adoptPersistentProofs(Solver& completed)
     rzone_table_.radix_nodes_ = std::move(completed.rzone_table_.radix_nodes_);
     rzone_table_.radix_roots_ = completed.rzone_table_.radix_roots_;
     completed.rzone_table_.radix_roots_ = {};
+    rzone_table_.ntuple_ = std::move(completed.rzone_table_.ntuple_);
     rzone_table_.statistics_ = {};
     rzone_table_.statistics_.loaded_certificates =
         rzone_table_.certificates_.size();
@@ -132,6 +133,8 @@ void Solver::adoptPersistentProofs(Solver& completed)
 SearchResult Solver::solve(Phase initial_phase)
 {
     if (solve_started_) throw std::logic_error("a Solver instance can only solve once");
+    // Allocate before the first node, after any batch handoff or snapshot load.
+    rzone_table_.prepareNTuple();
     solve_started_ = true;
     statistics_ = {};
     statistics_.player_tt_loaded_entries = player_tt_.size();
