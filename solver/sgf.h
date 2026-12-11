@@ -41,6 +41,12 @@ struct SgfMetadata {
     std::array<unsigned, 16> opening{};
     std::string network;
     std::string model_path;
+    // Descriptive provenance only; independent proof verification ignores it.
+    std::string action_ordering;
+    std::string pcn_mode, pcn_path, pcn_architecture, pcn_fingerprint;
+    unsigned pcn_training_goal = 0;
+    double pcn_q_band = 10;
+    bool base_model_loaded = true;
     double elapsed_seconds = 0;
     SearchStatistics statistics;
 };

@@ -10,6 +10,8 @@
 
 namespace solver2048 {
 
+enum class PcnMode { Off, Supporting, Main };
+
 struct SolverConfig {
     unsigned winning_tile = 0;
     std::uint64_t node_limit = 0;
@@ -32,6 +34,11 @@ struct SolverConfig {
     Phase initial_phase = Phase::Player;
     std::string network;
     std::string model_path;
+    PcnMode pcn_mode = PcnMode::Off;
+    std::filesystem::path pcn_path;
+    // User-facing percentage: 10 means 10%, not the fraction 0.10.
+    double pcn_q_band = 10;
+    double pcnRelativeQBand() const { return pcn_q_band / 100.0; }
     std::filesystem::path sgf_path;
 };
 
@@ -50,6 +57,8 @@ void validateSolverConfig(
 // Disable dependent options when their cache is off (TT normalization is batch-only).
 void normalizeSolverConfig(SolverConfig& config, bool require_single_run_fields = true);
 Phase parseInitialPhase(const std::string& value);
+PcnMode parsePcnMode(const std::string& value);
+const char* pcnModeName(PcnMode mode);
 std::array<unsigned, 16> parseOpeningSpec(const std::string& value);
 std::vector<std::array<unsigned, 16>> loadOpeningsFile(
     const std::filesystem::path& path);

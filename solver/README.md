@@ -184,6 +184,70 @@ model_path=models/4x6patt.w
 sgf_path=result/RZ/8_RZ.sgf
 ```
 
+The optional PCN configuration keys are:
+
+```ini
+pcn_mode=off
+pcn_path=
+pcn_q_band=10
+```
+
+`pcn_mode` accepts `off`, `supporting` (Q-candidate PCN ordering), or `main`
+(all-action PCN ordering). `pcn_path` is required for either enabled mode and
+uses the process working directory, like `model_path`. `pcn_q_band` is a finite,
+non-negative percentage: `10` means 10%, `0.835` means 0.835%, and `0` keeps
+only actions tied at maximum Q. Internally `pcnRelativeQBand()` divides by 100.
+The band applies to supporting mode. Omitting all three keys preserves the
+original solver with PCN off and a default band of 10%.
+
+PCN loading is active in both single-opening and batch runs. The checkpoint
+header selects the original 4x6 or 8x6 PCN architecture at runtime; the same
+solver executable accepts either. It also records the training goal separately
+from `winning_tile`, so a PCN trained for 2048 or a composite goal can order a
+32 solve. Checkpoint magic, goal ID, parameter count, file length, parameter
+indices and finite weights are validated. Missing or invalid models stop with
+an error instead of reverting to the Q baseline.
+
+For supporting mode, keep `network` and `model_path` for the Q network:
+
+```ini
+pcn_mode=supporting
+pcn_path=models/your-model.pcn
+pcn_q_band=10
+```
+
+For main mode, set `pcn_mode=main`. Q settings may be omitted, and Q weights are
+not loaded or evaluated. A game's physics-only interface supplies legal moves
+and terminal tests. Supporting mode requires the Q settings, and its Q
+architecture is independent of the PCN architecture. `off` preserves the
+original Q ordering and does not open `pcn_path`.
+
+Inference gives an afterstate that reaches the actual `winning_tile` exact log
+cost zero; other costs use `max(0, prediction)` with no upper clipping. PCN
+ordering changes only the order of search, retaining all legal actions. RZone,
+symmetry, TT, pruning, budgets and proof verification keep their configured
+semantics. Batch runs load one PCN and reuse it across openings and proof-table
+handoffs. Logs and SGFs record its mode, path, architecture, training goal ID,
+FNV-1a64 content fingerprint, percent/fraction band, Q usage and sorting counters.
+These fields describe provenance; independent proof verification does not load
+or trust the PCN. PCN settings currently come from the cfg file, without separate
+PCN command-line overrides.
+
+The loader uses `.pcn` weights directly, not training `.state` sidecars or
+original Q-network `.w` files. Build with `make solver`; the same build supports
+both PCN architectures. A short integration test can be run with:
+
+```sh
+make solver-pcn-test PCN_Q_MODEL=models/4x6patt.w
+```
+
+The test target builds the solver if necessary and requires an explicit existing
+4x6 Q-model path; it never downloads weights. `SOLVER_OUTPUT` accepts a custom
+path, including spaces. Compiler setting and Git version changes trigger rebuilding automatically;
+use `make -B solver` to force rebuilding unconditionally.
+`make solver-clean` removes only the configured binary outputs, using the
+sequential cleanup script; it preserves models, configs and proof files.
+
 CLI resource flags remain optional overrides applied after cfg loading. This is
 useful for one-off experiments without modifying the file.
 

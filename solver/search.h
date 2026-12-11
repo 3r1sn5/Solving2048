@@ -5,10 +5,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -124,6 +127,13 @@ struct SearchStatistics {
     std::uint64_t environment_persistent_tt_hits = 0;
     std::uint64_t player_tt_loaded_entries = 0;
     std::uint64_t environment_tt_loaded_entries = 0;
+    std::uint64_t cost_ordered_nodes = 0;
+    std::uint64_t cost_reordered_nodes = 0;
+    std::uint64_t cost_evaluations = 0;
+    std::uint64_t cost_eligible_nodes = 0;
+    std::uint64_t cost_candidate_actions = 0;
+    std::uint64_t cost_changed_first_nodes = 0;
+    std::uint64_t base_value_evaluations = 0;
     RZoneStatistics rzone;
 
     std::uint64_t combinedNodes() const { return player_nodes + environment_nodes; }
@@ -172,6 +182,8 @@ struct SearchResult {
     std::optional<double> root_action_value;
 };
 
+enum class ProofCostOrdering { AllActions, RelativeQBand };
+
 class Solver {
 public:
     using ProgressCallback = std::function<void(const SearchStatistics&)>;
@@ -182,6 +194,19 @@ public:
     // earlier SGF.
     void adoptPersistentProofs(Solver& completed);
     SearchResult solve(Phase initial_phase = Phase::Player);
+    // Optional ordering only. AllActions bypasses base values entirely;
+    // RelativeQBand reranks a prefix close to Qmax. Both retain every legal action.
+    using ProofCostEvaluator = std::function<double(Board)>;
+    void setProofCostEvaluator(ProofCostEvaluator evaluator,
+                              ProofCostOrdering ordering,
+                              double relative_q_band = 0) {
+        if (solve_started_) throw std::logic_error("cost evaluator must be set before solve");
+        if (!std::isfinite(relative_q_band) || relative_q_band < 0)
+            throw std::invalid_argument("relative Q band must be finite and nonnegative");
+        proof_cost_evaluator_ = std::move(evaluator);
+        proof_cost_ordering_ = ordering;
+        relative_q_band_ = relative_q_band;
+    }
 
 private:
     friend class RzFile;
@@ -228,6 +253,9 @@ private:
     double selectedSlideActionValue(Board board, Direction direction) const;
     bool atNodeLimit() const;
 
+    ProofCostEvaluator proof_cost_evaluator_;
+    ProofCostOrdering proof_cost_ordering_ = ProofCostOrdering::AllActions;
+    double relative_q_band_ = 0;
     const Game& game_;
     SolverOptions options_;
     ProgressCallback progress_;

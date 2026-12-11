@@ -10,6 +10,7 @@
 
 namespace solver2048 {
 
+
 SearchAction SearchAction::slide(Direction value)
 {
     SearchAction action;
@@ -310,6 +311,7 @@ double Solver::selectedSlideActionValue(Board board, Direction direction) const
 {
     for (const SlideResult& slide : game_.legalSlides(board)) {
         if (slide.direction != direction) continue;
+        if (proof_cost_evaluator_ && proof_cost_ordering_ == ProofCostOrdering::AllActions) return 0;
         const double afterstate_value = game_.evaluateAfterstate(slide.afterstate);
         if (!std::isfinite(afterstate_value)) {
             throw std::runtime_error("N-tuple evaluator returned a non-finite value");
@@ -458,22 +460,83 @@ Outcome Solver::solvePlayer(Board board, TraceNode& trace)
     trace.solved_by = SolvedBy::Backpropagation;
 
     std::vector<OrderedSlide> actions;
+    const bool cost_only = proof_cost_evaluator_ && proof_cost_ordering_ == ProofCostOrdering::AllActions;
     for (const SlideResult& slide : game_.legalSlides(board)) {
-        const double afterstate_value = game_.evaluateAfterstate(slide.afterstate);
+        const double afterstate_value = cost_only ? 0 : game_.evaluateAfterstate(slide.afterstate);
+        statistics_.base_value_evaluations += !cost_only;
         if (!std::isfinite(afterstate_value)) {
             throw std::runtime_error("N-tuple evaluator returned a non-finite value");
         }
-        const double action_value = static_cast<double>(slide.reward) + afterstate_value;
+        const double action_value = cost_only ? 0 : static_cast<double>(slide.reward) + afterstate_value;
         actions.push_back({slide, afterstate_value, action_value});
     }
-    std::sort(actions.begin(), actions.end(), [](const OrderedSlide& lhs, const OrderedSlide& rhs) {
-        if (lhs.action_value != rhs.action_value) return lhs.action_value > rhs.action_value;
-        return directionOpcode(lhs.slide.direction) < directionOpcode(rhs.slide.direction);
-    });
+    std::sort(actions.begin(), actions.end(),
+              [](const OrderedSlide &lhs, const OrderedSlide &rhs)
+              {
+                  if (lhs.action_value != rhs.action_value)
+                      return lhs.action_value > rhs.action_value;
+                  return directionOpcode(lhs.slide.direction) <
+                         directionOpcode(rhs.slide.direction);
+              });
+
+    if (proof_cost_evaluator_ && !actions.empty())
+    {
+        std::size_t candidates = actions.size();
+        if (proof_cost_ordering_ == ProofCostOrdering::RelativeQBand)
+        {
+            const double maximum = actions.front().action_value,
+                         scale = std::max(1.0, std::abs(maximum));
+            candidates = 1;
+            while (candidates < actions.size() &&
+                   (maximum - actions[candidates].action_value) / scale <= relative_q_band_)
+                ++candidates;
+        }
+        ++statistics_.cost_eligible_nodes;
+        statistics_.cost_candidate_actions += candidates;
+        if (candidates >= 2)
+        {
+            std::array<double, 4> scores{};
+            std::array<unsigned, 4> order{};
+            for (unsigned i = 0; i < candidates; ++i)
+            {
+                scores[i] = proof_cost_evaluator_(actions[i].slide.afterstate);
+                order[i] = i;
+                if (!std::isfinite(scores[i]))
+                    throw std::runtime_error("Proof-cost evaluator returned a non-finite value");
+            }
+            ++statistics_.cost_ordered_nodes;
+            statistics_.cost_evaluations += candidates;
+            std::stable_sort(order.begin(), order.begin() + candidates,
+                             [&](auto x, auto y)
+                             {
+                                 if (scores[x] != scores[y])
+                                     return scores[x] < scores[y];
+                                 if (cost_only)
+                                 {
+                                     const bool xt = game_.hasWinningTile(
+                                         actions[x].slide.afterstate, options_.winning_tile);
+                                     const bool yt = game_.hasWinningTile(
+                                         actions[y].slide.afterstate, options_.winning_tile);
+                                     if (xt != yt)
+                                         return xt;
+                                 }
+                                 return false;
+                             });
+            bool changed = false;
+            for (unsigned i = 0; i < candidates; ++i)
+                changed |= order[i] != i;
+            statistics_.cost_reordered_nodes += changed;
+            statistics_.cost_changed_first_nodes += order[0] != 0;
+            const auto copy = actions;
+            for (unsigned i = 0; i < candidates; ++i)
+                actions[i] = copy[order[i]];
+        }
+    }
 
     trace.children_total = actions.size();
     statistics_.player_actions += actions.size();
-    if (actions.empty()) {
+    if (actions.empty())
+    {
         trace.outcome = Outcome::Loss;
         trace.terminal_reason = TerminalReason::NoLegalMove;
         trace.solved_by = SolvedBy::Terminal;

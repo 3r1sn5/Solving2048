@@ -187,6 +187,28 @@ std::string nodeComment(const TraceNode& node, const SgfMetadata* metadata)
         if (metadata->tt_environment_records) {
             comment << '\n' << "tt_environment_records = " << *metadata->tt_environment_records;
         }
+        if (!metadata->action_ordering.empty()) {
+            comment << '\n' << "action_ordering = " << metadata->action_ordering
+                    << '\n' << "cost_ordered_nodes = " << metadata->statistics.cost_ordered_nodes
+                    << '\n' << "cost_reordered_nodes = " << metadata->statistics.cost_reordered_nodes
+                    << '\n' << "cost_evaluations = " << metadata->statistics.cost_evaluations;
+        }
+        if (!metadata->pcn_mode.empty()) {
+            comment << '\n' << "pcn_mode = " << metadata->pcn_mode
+                    << '\n' << "pcn_path = " << metadata->pcn_path
+                    << '\n' << "pcn_architecture = " << metadata->pcn_architecture
+                    << '\n' << "pcn_training_goal_id = " << metadata->pcn_training_goal
+                    << '\n' << "pcn_fingerprint = " << metadata->pcn_fingerprint
+                    << std::setprecision(17)
+                    << '\n' << "pcn_q_band_percent = " << metadata->pcn_q_band
+                    << '\n' << "pcn_q_band_fraction = " << metadata->pcn_q_band / 100.0
+                    << std::setprecision(12)
+                    << '\n' << "base_model_loaded = " << metadata->base_model_loaded
+                    << '\n' << "base_value_evaluations = " << metadata->statistics.base_value_evaluations
+                    << '\n' << "cost_eligible_nodes = " << metadata->statistics.cost_eligible_nodes
+                    << '\n' << "cost_candidate_actions = " << metadata->statistics.cost_candidate_actions
+                    << '\n' << "cost_changed_first_nodes = " << metadata->statistics.cost_changed_first_nodes;
+        }
         if (metadata->rz_format_version) {
             comment << '\n' << "rz_format_version = " << *metadata->rz_format_version;
         }

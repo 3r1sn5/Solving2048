@@ -21,3 +21,9 @@ initial_phase=player
 network=4x6patt
 model_path=models/4x6patt.w
 sgf_path=result/RZ/8_RZ.sgf
+
+# Optional PCN settings: off, supporting, or main. Enabled modes require a .pcn path.
+pcn_mode=off
+pcn_path=
+# Percentage, so 10 means 10%; fractional percentages such as 0.835 are allowed.
+pcn_q_band=10

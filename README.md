@@ -1,5 +1,7 @@
 # moporgic/TDL2048+
 
+PCN extension: [training and curriculum](proof_cost/README.md), [solver configuration](solver/README.md#defaults-and-configuration).
+
 [TDL2048+](https://github.com/moporgic/TDL2048) is a highly optimized temporal difference (TD) learning framework for [2048](https://gabrielecirulli.github.io/2048/).
 
 ### Features

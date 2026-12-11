@@ -3,9 +3,8 @@
 /Release
 /Debug
 /Default
-/__pycache__
-/solver/tree_viewer/__pycache__/
-/solver/tools/__pycache__/
+__pycache__/
+*.py[cod]
 /.worktrees/
 /solver/solver.cfg
 *.tree-index/
@@ -39,3 +38,23 @@
 make-profile.sh
 *.DS_Store
 [Tt]humbs.db
+
+# PCN models, checkpoints, and local experiment output
+*.pcn
+/models/
+/runs/
+/reports/
+/experiments/
+
+# Local research references, plans, and discussion reports.
+# Keep maintained README files and example configs versioned.
+/9938_Game_Solving_with_Online_.pdf
+/MCTS_DFS_active_pruning_audit_*.json
+/MCTS_DFS_active_pruning_audit_*.md
+/PCN_advisor_report_*.md
+/PCN_experiment_report_*.md
+/PCN_plan.md
+/PCN_training_plan.md
+/PROOF_COST_PLAN.md
+/training_report.md
+/to-do.txt

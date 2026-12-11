@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -51,6 +52,23 @@ std::uint64_t parseUnsigned(const std::string& value,
         return parsed;
     } catch (const std::exception&) {
         throw configError(path, line, key + " requires a non-negative 64-bit integer");
+    }
+}
+
+double parsePercentage(const std::string& value,
+                       const std::filesystem::path& path,
+                       std::size_t line,
+                       const std::string& key)
+{
+    try {
+        std::size_t consumed = 0;
+        const double result = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(result) || result < 0) {
+            throw std::invalid_argument("invalid percentage");
+        }
+        return result;
+    } catch (const std::exception&) {
+        throw configError(path, line, key + " requires a finite non-negative percentage (10 means 10%)");
     }
 }
 
@@ -111,6 +129,24 @@ std::array<unsigned, 16> parseOpening(const std::string& value,
 }
 
 } // namespace
+
+PcnMode parsePcnMode(const std::string& value)
+{
+    if (value == "off") return PcnMode::Off;
+    if (value == "supporting") return PcnMode::Supporting;
+    if (value == "main") return PcnMode::Main;
+    throw std::invalid_argument("pcn_mode must be off, supporting, or main");
+}
+
+const char* pcnModeName(PcnMode mode)
+{
+    switch (mode) {
+    case PcnMode::Off: return "off";
+    case PcnMode::Supporting: return "supporting";
+    case PcnMode::Main: return "main";
+    }
+    throw std::invalid_argument("invalid PCN mode");
+}
 
 void normalizeSolverConfig(SolverConfig& value, bool require_single_run_fields)
 {
@@ -174,8 +210,17 @@ void validateSolverConfig(const SolverConfig& value, bool require_single_run_fie
         }
         if (value.sgf_path.empty()) throw std::invalid_argument("sgf_path cannot be empty");
     }
-    if (value.network.empty()) throw std::invalid_argument("network cannot be empty");
-    if (value.model_path.empty()) throw std::invalid_argument("model_path cannot be empty");
+    (void)pcnModeName(value.pcn_mode);
+    if (!std::isfinite(value.pcn_q_band) || value.pcn_q_band < 0) {
+        throw std::invalid_argument("pcn_q_band requires a finite non-negative percentage (10 means 10%)");
+    }
+    if (value.pcn_mode != PcnMode::Off && value.pcn_path.empty()) {
+        throw std::invalid_argument("pcn_path is required when pcn_mode is supporting or main");
+    }
+    if (value.pcn_mode != PcnMode::Main) {
+        if (value.network.empty()) throw std::invalid_argument("network cannot be empty");
+        if (value.model_path.empty()) throw std::invalid_argument("model_path cannot be empty");
+    }
 }
 
 SolverConfig loadSolverConfig(
@@ -209,9 +254,15 @@ SolverConfig loadSolverConfig(
         "initial_phase",
         "network",
         "model_path",
+        "pcn_mode",
+        "pcn_path",
+        "pcn_q_band",
         "sgf_path",
     };
     static const std::unordered_set<std::string> optional = {
+        "pcn_mode",
+        "pcn_path",
+        "pcn_q_band",
         "initial_phase",
         // Added after the original strict cfg format. Keep older experiment
         // files usable; absent keys retain their SolverConfig defaults.
@@ -297,6 +348,16 @@ SolverConfig loadSolverConfig(
             result.network = value;
         } else if (key == "model_path") {
             result.model_path = value;
+        } else if (key == "pcn_mode") {
+            try {
+                result.pcn_mode = parsePcnMode(value);
+            } catch (const std::exception& error) {
+                throw configError(path, line_number, error.what());
+            }
+        } else if (key == "pcn_path") {
+            result.pcn_path = value;
+        } else if (key == "pcn_q_band") {
+            result.pcn_q_band = parsePercentage(value, path, line_number, key);
         } else if (key == "sgf_path") {
             result.sgf_path = value;
         }
@@ -305,6 +366,7 @@ SolverConfig loadSolverConfig(
 
     for (const std::string& key : known) {
         if (optional.count(key) != 0) continue;
+        if (result.pcn_mode == PcnMode::Main && (key == "network" || key == "model_path")) continue;
         if (!require_single_run_fields &&
             (key == "opening" || key == "sgf_path")) {
             continue;

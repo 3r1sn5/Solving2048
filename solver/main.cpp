@@ -1,4 +1,5 @@
 #include "config.h"
+#include "pcn.h"
 #include "game_api.h"
 #include "proof_checker.h"
 #include "proof_sequence.h"
@@ -397,7 +398,7 @@ SgfMetadata batchSgfMetadata(
     return metadata;
 }
 
-int runBatch(const CommandLine& command)
+int runBatch(const CommandLine& command, const PcnSupport& pcn)
 {
     const SolverConfig& settings = command.settings;
     const std::filesystem::path output_directory =
@@ -478,7 +479,7 @@ int runBatch(const CommandLine& command)
     status.flush();
 
     struct RetainedSolver {
-        std::unique_ptr<GameApi> game;
+        std::unique_ptr<Game> game;
         std::unique_ptr<Solver> solver;
     };
     std::optional<RetainedSolver> retained;
@@ -493,8 +494,7 @@ int runBatch(const CommandLine& command)
                   << command.batch_openings.size() << ": "
                   << formatOpening(opening) << '\n';
 
-        auto game = std::make_unique<GameApi>(
-            settings.network, settings.model_path, opening);
+        auto game = pcn.makeGame(opening);
         const auto opening_started = std::chrono::steady_clock::now();
         auto solver = std::make_unique<Solver>(
             *game,
@@ -511,6 +511,7 @@ int runBatch(const CommandLine& command)
                           << " elapsed=" << std::fixed << std::setprecision(3)
                           << elapsed << "s\n";
             });
+        pcn.attach(*solver, *game);
         if (retained) {
             solver->adoptPersistentProofs(*retained->solver);
             retained.reset();
@@ -567,7 +568,7 @@ int runBatch(const CommandLine& command)
                 rz_summary = saved;
             }
         }
-        const SgfMetadata metadata = batchSgfMetadata(
+        SgfMetadata metadata = batchSgfMetadata(
             command,
             opening,
             result,
@@ -578,7 +579,9 @@ int runBatch(const CommandLine& command)
             rz_path,
             tt_summary,
             rz_summary);
+        pcn.annotate(metadata);
         SgfWriter::write(sgf_path, result, metadata);
+        pcn.printStatistics(result.statistics, std::cout);
 
         status << "opening=" << index + 1
                << " phase=" << (settings.initial_phase == Phase::Player ? "player" : "environment")
@@ -672,16 +675,18 @@ int main(int argc, char** argv)
             printHelp(argv[0]);
             return 0;
         }
-        if (command.batchMode()) return runBatch(command);
+        const PcnSupport pcn(command.settings);
+        pcn.printConfiguration(std::cout);
+        if (command.batchMode()) return runBatch(command, pcn);
 
         const SolverConfig& settings = command.settings;
 
-        GameApi game(settings.network, settings.model_path, settings.opening);
+        auto game = pcn.makeGame(settings.opening);
         const SolverOptions options = solverOptions(settings);
 
         std::cout << "configuration: " << command.config_path.string() << '\n';
         std::cout << "initial board (" << phaseName(settings.initial_phase) << " to move):\n";
-        printBoard(game.tileValues(game.fixedOpening()));
+        printBoard(game->tileValues(game->fixedOpening()));
         std::cout << "opening: " << formatOpening(settings.opening) << '\n'
                   << "winning tile: " << settings.winning_tile << '\n'
                   << "node limit: " << settings.node_limit << " (0 = unlimited)\n"
@@ -710,12 +715,12 @@ int main(int argc, char** argv)
                   << (settings.rzone_trimming ? "enabled" : "disabled") << '\n'
                   << "RZone full-board placement fallback: "
                   << (settings.rzone_full_board_placement_fallback ? "enabled" : "disabled") << '\n'
-                  << "network: " << settings.network << '\n'
-                  << "model: " << settings.model_path << '\n'
+                  << "network: " << pcn.networkName() << '\n'
+                  << "model: " << pcn.modelPath() << '\n'
                   << "SGF output: " << settings.sgf_path.string() << '\n';
 
         auto started = std::chrono::steady_clock::now();
-        Solver solver(game, options, [&](const SearchStatistics& statistics) {
+        Solver solver(*game, options, [&](const SearchStatistics& statistics) {
             const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             std::cerr << "progress: visited=" << statistics.combinedNodes()
                       << " player_visited=" << statistics.player_nodes
@@ -726,6 +731,7 @@ int main(int argc, char** argv)
                       << " trace_bytes=" << statistics.trace_storage_bytes
                       << " elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n";
         });
+        pcn.attach(solver, *game);
         std::optional<TtFileSummary> loaded_tt;
         if (settings.load_tt) {
             std::error_code exists_error;
@@ -835,7 +841,9 @@ int main(int argc, char** argv)
         metadata.statistics = result.statistics;
         metadata.config_path = command.config_path;
         metadata.opening = settings.opening;
+        pcn.annotate(metadata);
         SgfWriter::write(settings.sgf_path, result, metadata);
+        pcn.printStatistics(result.statistics, std::cout);
 
         std::cout << std::fixed << std::setprecision(6)
                   << "root result: " << outcomeName(result.outcome) << '\n';

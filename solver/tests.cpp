@@ -1,4 +1,5 @@
 #include "config.h"
+#include "pcn_tests.h"
 #include "compact_trace.h"
 #include "game_api.h"
 #include "proof_checker.h"
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -861,6 +863,57 @@ std::string validConfigText()
         "network=4x6patt\n"
         "model_path=models/4x6patt.w\n"
         "sgf_path=solver/custom.sgf\n";
+}
+
+void testSolverPcnConfig()
+{
+    using solver2048::PcnMode;
+    const auto legacy = solver2048::loadSolverConfig(TemporaryConfigFile(validConfigText()).path);
+    check(legacy.pcn_mode == PcnMode::Off && legacy.pcn_path.empty() && legacy.pcn_q_band == 10,
+          "old cfg must default to PCN disabled and 10 percent");
+    checkNear(legacy.pcnRelativeQBand(), 0.10, 1e-15, "default percentage conversion");
+    for (const std::string mode : {"off", "supporting", "main"}) {
+        for (bool single : {false, true}) {
+            TemporaryConfigFile file(validConfigText() + "pcn_mode=" + mode +
+                "\npcn_path=models/cost.pcn\npcn_q_band=10\n");
+            const auto parsed = solver2048::loadSolverConfig(file.path, single);
+            check(solver2048::pcnModeName(parsed.pcn_mode) == mode && parsed.pcn_path == "models/cost.pcn",
+                  "PCN mode/path must parse for both single and batch runs");
+            checkNear(parsed.pcnRelativeQBand(), .1, 1e-15, "10 must mean ten percent");
+        }
+    }
+    for (const std::string percentage : {"0", "0.835", "50", "100", "200"}) {
+        TemporaryConfigFile file(validConfigText() + "pcn_q_band=" + percentage + "\n");
+        const auto parsed = solver2048::loadSolverConfig(file.path);
+        checkNear(parsed.pcn_q_band, std::stod(percentage), 1e-15, "percentage value changed");
+        checkNear(parsed.pcnRelativeQBand(), std::stod(percentage) / 100, 1e-15, "percentage converted twice");
+    }
+    for (const std::string mode : {"supporting", "main"}) {
+        TemporaryConfigFile missing(validConfigText() + "pcn_mode=" + mode + "\n");
+        checkThrows([&] { solver2048::loadSolverConfig(missing.path); }, "enabled PCN must require its path");
+    }
+    for (const std::string value : {"", "-1", "nan", "inf", "1e999", "10%", "10junk"}) {
+        TemporaryConfigFile file(validConfigText() + "pcn_q_band=" + value + "\n");
+        checkThrows([&] { solver2048::loadSolverConfig(file.path); }, "invalid PCN percentage accepted");
+    }
+    TemporaryConfigFile unknown(validConfigText() + "pcn_mode=maybe\n");
+    checkThrows([&] { solver2048::loadSolverConfig(unknown.path); }, "unknown PCN mode accepted");
+    for (const std::string key : {"pcn_mode", "pcn_path", "pcn_q_band"}) {
+        const auto value = key == "pcn_mode" ? "off" : key == "pcn_path" ? "model.pcn" : "10";
+        TemporaryConfigFile duplicate(validConfigText() + key + "=" + value + "\n" + key + "=" + value + "\n");
+        checkThrows([&] { solver2048::loadSolverConfig(duplicate.path); }, "duplicate PCN setting accepted");
+    }
+    std::string only_pcn = validConfigText();
+    for (const std::string line : {"network=4x6patt\n", "model_path=models/4x6patt.w\n"})
+        only_pcn.erase(only_pcn.find(line), line.size());
+    TemporaryConfigFile main_only(only_pcn + "pcn_mode=main\npcn_path=cost.pcn\n");
+    const auto parsed_main = solver2048::loadSolverConfig(main_only.path);
+    check(parsed_main.network.empty() && parsed_main.model_path.empty(), "main PCN must not require Q config");
+    TemporaryConfigFile support_only(only_pcn + "pcn_mode=supporting\npcn_path=cost.pcn\n");
+    checkThrows([&] { solver2048::loadSolverConfig(support_only.path); }, "supporting PCN must require Q config");
+    auto invalid = legacy;
+    invalid.pcn_q_band = std::numeric_limits<double>::infinity();
+    checkThrows([&] { solver2048::validateSolverConfig(invalid); }, "programmatic nonfinite percentage accepted");
 }
 
 void testSolverConfigParsingAndValidation()
@@ -3687,11 +3740,111 @@ void testCompactTraceOwnershipAndExport()
     checkThrows([&] { solver.solve(); }, "completed Solver must still reject a second solve");
 }
 
+void testEnvironmentSetupSgf()
+{
+    FakeGame game(5); game.winning_states.insert(5);
+    const auto r=Solver(game,SolverOptions{32}).solve(Phase::Environment);
+    SgfMetadata meta;meta.winning_tile=32;meta.opening[0]=32;
+    meta.statistics=r.statistics;meta.network="4x6patt";meta.model_path="unused.w";
+    TemporarySgf file;SgfWriter::write(file.path,r,meta);
+    const auto manifest=solver2048::readProofManifest(file.path);
+    check(manifest.root_phase==Phase::Environment && manifest.root_board.raw==5,"arbitrary environment setup manifest");
+    const auto verified=solver2048::verifySgfProof(file.path,manifest,ProofTable::empty(32));
+    check(verified.root_outcome==Outcome::Win,"arbitrary setup terminal proof verification");
+}
+
+void testProofCostStableBandOrdering()
+{
+    FakeGame game;
+    game.slides[1]={slide(Direction::Left,13),slide(Direction::Down,12),
+                    slide(Direction::Right,11),slide(Direction::Up,10)};
+    game.values={{10,30},{11,20},{12,10},{13,0}};
+    for(unsigned i=10;i<14;++i)game.placements[i]={placement(0,2,i+10)};
+    std::vector<std::uint64_t> queries;
+    Solver hybrid(game,SolverOptions{});
+    hybrid.setProofCostEvaluator([&](Board b){queries.push_back(b.raw);return b.raw==10?100.0:1.0;},solver2048::ProofCostOrdering::RelativeQBand,0.4);
+    const auto result=expandTraceForInspection(hybrid.solve());
+    check(result.outcome==Outcome::Loss && result.root->children.size()==4,"cost ordering removed legal actions");
+    const std::array<Direction,4> expected={Direction::Right,Direction::Up,Direction::Down,Direction::Left};
+    for(unsigned i=0;i<4;++i)check(incomingDirection(*result.root->children[i])==expected[i],"cost ordering exceeded Q band");
+    check(queries==std::vector<std::uint64_t>{10,11},"cost evaluator queried outside Q band");
+    checkNear(*result.root->children[0]->action_value,20,0,"cost ordering overwrote base Q");
+    check(result.statistics.cost_ordered_nodes==1 && result.statistics.cost_reordered_nodes==1 &&
+          result.statistics.cost_evaluations==2,"cost ordering counters");
+    checkThrows([&]{hybrid.setProofCostEvaluator({},solver2048::ProofCostOrdering::RelativeQBand,0.4);},"late cost evaluator accepted");
+    const auto plain=expandTraceForInspection(Solver(game,SolverOptions{}).solve());
+    check(plain.statistics.combinedNodes()==result.statistics.combinedNodes() &&
+          plain.statistics.cost_ordered_nodes==0,"disabled cost ordering changed full-loss node count");
+    Solver tied(game,SolverOptions{});tied.setProofCostEvaluator([](Board){return 1.0;},solver2048::ProofCostOrdering::RelativeQBand,0.4);
+    const auto equal=expandTraceForInspection(tied.solve());
+    check(equal.statistics.cost_reordered_nodes==0 && incomingDirection(*equal.root->children[0])==Direction::Up,"equal costs changed base order");
+    Solver invalid(game,SolverOptions{});invalid.setProofCostEvaluator([](Board){return std::numeric_limits<double>::quiet_NaN();},solver2048::ProofCostOrdering::RelativeQBand,0.4);
+    checkThrows([&]{invalid.solve();},"nonfinite proof cost accepted");
+}
+
+void testProofCostFallbackAndSingleAction()
+{
+    FakeGame game;game.slides[1]={slide(Direction::Up,10),slide(Direction::Right,11),slide(Direction::Down,12)};
+    game.values={{10,30},{11,20},{12,10}};game.winning_states.insert(10);
+    game.placements[11]={placement(0,2,21)};
+    Solver solver(game,SolverOptions{});solver.setProofCostEvaluator([](Board b){return b.raw==11?1.0:100.0;},solver2048::ProofCostOrdering::RelativeQBand,0.4);
+    const auto result=expandTraceForInspection(solver.solve());
+    check(result.outcome==Outcome::Win && result.root->children.size()==2,"cheap LOSS prevented WIN fallback");
+    check(incomingDirection(*result.root->children[0])==Direction::Right &&
+          incomingDirection(*result.root->children[1])==Direction::Up,"fallback action order");
+    check(result.root->skipped_actions.size()==1 && result.root->skipped_actions[0].direction==Direction::Down,"remaining legal action missing");
+    FakeGame single;single.slides[1]={slide(Direction::Left,10)};single.values[10]=1;single.winning_states.insert(10);
+    Solver one(single,SolverOptions{});one.setProofCostEvaluator([](Board)->double{throw std::runtime_error("must not evaluate one action");},solver2048::ProofCostOrdering::RelativeQBand,0.4);
+    const auto only=one.solve();check(only.outcome==Outcome::Win && only.statistics.cost_evaluations==0,"single-action cost handling");
+}
+
+void testProofCostAllActionsWithoutBaseValues()
+{
+    FakeGame game;game.slides[1]={slide(Direction::Left,13),slide(Direction::Up,10),slide(Direction::Right,11),slide(Direction::Down,12)};
+    for(unsigned i=10;i<14;++i)game.placements[i]={placement(0,2,i+10)};
+    const std::unordered_map<std::uint64_t,double> costs={{10,1000},{11,2000},{12,22},{13,3000}};
+    Solver solver(game,SolverOptions{});
+    solver.setProofCostEvaluator([&](Board b){return costs.at(b.raw);},solver2048::ProofCostOrdering::AllActions);
+    const auto r=expandTraceForInspection(solver.solve());
+    check(r.outcome==Outcome::Loss&&r.root->children.size()==4,"pure cost discarded legal moves");
+    const std::array<Direction,4> expected={Direction::Down,Direction::Up,Direction::Right,Direction::Left};
+    for(unsigned i=0;i<4;++i)check(incomingDirection(*r.root->children[i])==expected[i],"all-action cost order");
+    check(game.evaluated_afterstates.empty()&&r.statistics.base_value_evaluations==0,"pure cost queried base model");
+    check(r.statistics.cost_candidate_actions==4&&r.statistics.cost_evaluations==4&&r.statistics.cost_changed_first_nodes==1,"all-action counters");
+    FakeGame terminal;terminal.slides[1]={slide(Direction::Up,10),slide(Direction::Down,11)};terminal.winning_states.insert(11);
+    Solver equal(terminal,SolverOptions{});equal.setProofCostEvaluator([](Board){return 0.0;},solver2048::ProofCostOrdering::AllActions);
+    const auto t=expandTraceForInspection(equal.solve());
+    check(t.outcome==Outcome::Win&&incomingDirection(*t.root->children[0])==Direction::Down,"pure-cost exact terminal tie");
+}
+
+void testProofCostRelativeQBand()
+{
+    FakeGame game;game.slides[1]={slide(Direction::Up,10),slide(Direction::Right,11),slide(Direction::Down,12),slide(Direction::Left,13)};
+    game.values={{10,1000},{11,999},{12,995},{13,900}};
+    for(unsigned i=10;i<14;++i)game.placements[i]={placement(0,2,i+10)};
+    const std::unordered_map<std::uint64_t,double> costs={{10,1000},{11,2000},{12,22},{13,1}};std::vector<std::uint64_t> queries;
+    Solver solver(game,SolverOptions{});solver.setProofCostEvaluator([&](Board b){queries.push_back(b.raw);return costs.at(b.raw);},solver2048::ProofCostOrdering::RelativeQBand,0.01);
+    const auto r=expandTraceForInspection(solver.solve());
+    const std::array<Direction,4> expected={Direction::Down,Direction::Up,Direction::Right,Direction::Left};
+    for(unsigned i=0;i<4;++i)check(incomingDirection(*r.root->children[i])==expected[i],"Q-band boundaries/order");
+    check(queries==std::vector<std::uint64_t>{10,11,12},"Q band did not include rank3 or queried excluded rank4");
+    check(r.statistics.base_value_evaluations==4&&r.statistics.cost_candidate_actions==3,"Q band counters");
+    checkNear(*r.root->children[0]->action_value,995,0,"Q band overwrote base Q");
+    Solver zero(game,SolverOptions{});zero.setProofCostEvaluator([](Board)->double{throw std::runtime_error("single candidate must skip inference");},solver2048::ProofCostOrdering::RelativeQBand,0);
+    const auto z=zero.solve();check(z.statistics.cost_eligible_nodes==1&&z.statistics.cost_candidate_actions==1&&z.statistics.cost_evaluations==0,"zero Q band handling");
+    checkThrows([&]{Solver invalid(game,SolverOptions{});invalid.setProofCostEvaluator([](Board){return 0.0;},solver2048::ProofCostOrdering::RelativeQBand,-0.01);},"negative Q band accepted");
+}
+
 } // namespace
 
 int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+        {"pure proof-cost ordering without any base value",testProofCostAllActionsWithoutBaseValues},
+        {"relative-Q candidate band and legal fallback",testProofCostRelativeQBand},
+        {"proof-cost stable Q-band ordering and base values",testProofCostStableBandOrdering},
+        {"proof-cost losing-action fallback and single action",testProofCostFallbackAndSingleAction},
+        {"arbitrary environment setup proof", testEnvironmentSetupSgf},
         {"compact trace fields and block boundaries", testCompactTraceRoundTrip},
         {"compact trace lifetime, progress, and SGF equivalence", testCompactTraceOwnershipAndExport},
         {"Player OR: Unknown, Win, and skipped", testPlayerOrUnknownWinAndSkipped},
@@ -3701,6 +3854,9 @@ int main()
         {"reward + value ordering and direction tie-break",
          testActionValueOrderingAndDirectionTieBreak},
         {"solver.cfg parsing and validation", testSolverConfigParsingAndValidation},
+        {"PCN config modes and percentage units", testSolverPcnConfig},
+        {"runtime PCN architecture and checkpoint validation", solver2048::testRuntimePcn},
+        {"PCN session, terminal targets and SGF metadata", solver2048::testPcnSolverSession},
         {"RZone certificate lifts and replay-free lookup", testRZoneCertificateLiftsAndLookup},
         {"full-board placement fallback and independent validation", testFullBoardPlacementFallback},
         {"RZone improved trimming and completion interactions", testImprovedRZoneTrimming},
