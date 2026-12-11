@@ -26,8 +26,16 @@ __pycache__/
 /solver/proof_checker
 /solver/rz_viewer_export
 /solver/tree_viewer_index
-/solver/*.sgf
-/solver/*.sgf.tmp
+
+# Generated search traces, RZone proofs, transposition tables and viewer exports
+*.sgf
+*.sgf.tmp
+*.rz
+*.rz.tmp
+*.tt
+*.tt.tmp
+*.viewer.json
+*.viewer.*.json
 
 # Model files
 *.w
@@ -42,6 +50,7 @@ make-profile.sh
 # PCN models, checkpoints, and local experiment output
 *.pcn
 /models/
+/result/
 /runs/
 /reports/
 /experiments/
@@ -49,6 +58,7 @@ make-profile.sh
 # Local research references, plans, and discussion reports.
 # Keep maintained README files and example configs versioned.
 /9938_Game_Solving_with_Online_.pdf
+/Computational bounds for the 2048 game.pdf
 /MCTS_DFS_active_pruning_audit_*.json
 /MCTS_DFS_active_pruning_audit_*.md
 /PCN_advisor_report_*.md
