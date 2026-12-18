@@ -74,10 +74,13 @@ RZoneTable RZoneTable::workerView(const Game& game) const
 
 std::pair<RZoneCertificateId, bool> RZoneTable::internNTuple(RZoneCertificate certificate)
 {
-    auto [owner, fresh] = shared_->identities.insert(identity_cursor_, certificate, 0u);
+    // The identity entry owns the sole certificate copy. The ID directory only
+    // points at it; ID assignment can be completed by any contending helper.
+    certificate.id.store(kNoRZoneCertificate, std::memory_order_relaxed);
+    auto [owner, fresh] = shared_->identities.insertEntry(identity_cursor_, certificate);
     for (;;) {
         auto previous = shared_->count.load(std::memory_order_acquire);
-        const auto assigned = owner->load(std::memory_order_acquire);
+        const auto assigned = owner->key.id.load(std::memory_order_acquire);
         if (assigned) {
             if (assigned > previous) {
                 auto predecessor = assigned - 1;
@@ -86,14 +89,15 @@ std::pair<RZoneCertificateId, bool> RZoneTable::internNTuple(RZoneCertificate ce
             return {assigned, fresh};
         }
         if (previous == UINT32_MAX) throw std::overflow_error("RZone certificate ID space exhausted");
-        certificate.id = previous + 1;
-        auto [record, inserted] = shared_->records.insert(directory_cursor_, certificate.id,
-            SharedRZoneProofs::Record{certificate, owner});
-        (void)inserted;
-        // Multiple helpers may store the same ID. The immutable winning record
-        // fixes its owner before count advances, so an ID can never be reused.
-        record->owner->store(certificate.id, std::memory_order_release);
-        shared_->count.compare_exchange_strong(previous, certificate.id);
+        const auto id = previous + 1;
+        auto* record = shared_->records.install(id, owner);
+        RZoneCertificateId expected = kNoRZoneCertificate;
+        if (!record->key.id.compare_exchange_strong(expected, id, std::memory_order_acq_rel) &&
+            expected != id) {
+            throw std::logic_error("RZone identity assigned to two certificate IDs");
+        }
+        // A visible, complete certificate always precedes the dense prefix.
+        shared_->count.compare_exchange_strong(previous, id);
     }
 }
 

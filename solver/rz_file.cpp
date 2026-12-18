@@ -492,7 +492,7 @@ std::vector<RZoneCertificate> validateRecords(
             }
 
             RZoneCertificate certificate;
-            certificate.id = id;
+            certificate.id.store(id, std::memory_order_relaxed);
             certificate.kind = decodeKind(record.kind);
             certificate.phase = decodePhase(record.phase);
             certificate.winning_tile = winning_tile;

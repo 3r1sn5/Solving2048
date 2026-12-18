@@ -15,14 +15,19 @@ namespace solver2048 {
 // Move, traversal for serialization, and destruction require quiescence.
 template <class Key, class Value, class Hash = std::hash<Key>, class Equal = std::equal_to<Key>>
 class AppendTable {
-    struct Node {
+  public:
+    // Stable entry handles let secondary indices reference the owning key/value
+    // without making another copy. Fields used by Hash/Equal never change.
+    struct Entry {
         Key key;
         Value value;
-        Node* next;
+        Entry* next;
         template <class... Args>
-        Node(const Key& k, Node* n, Args&&... args)
+        Entry(const Key& k, Entry* n, Args&&... args)
             : key(k), value(std::forward<Args>(args)...), next(n) {}
     };
+  private:
+    using Node = Entry;
     struct Block {
         std::array<std::optional<Node>, 256> nodes;
         unsigned used = 0;
@@ -107,6 +112,12 @@ class AppendTable {
 
     template <class... Args>
     std::pair<Value*, bool> insert(Cursor& writer, const Key& key, Args&&... args) {
+        const auto [entry, inserted] = insertEntry(writer, key, std::forward<Args>(args)...);
+        return {&entry->value, inserted};
+    }
+
+    template <class... Args>
+    std::pair<Entry*, bool> insertEntry(Cursor& writer, const Key& key, Args&&... args) {
         const auto i = bucket(key);
         auto& dir = state_->pages[i >> 8];
         auto* page = dir.load(std::memory_order_acquire);
@@ -124,7 +135,7 @@ class AppendTable {
                 if (Equal{}(n->key, key)) {
                     if (candidate)
                         writer.block->nodes[writer.block->used].reset();
-                    return {&n->value, false};
+                    return {n, false};
                 }
             }
             if (!candidate) {
@@ -146,7 +157,7 @@ class AppendTable {
             if (head.compare_exchange_strong(observed, candidate, std::memory_order_acq_rel)) {
                 ++writer.block->used;
                 state_->size.fetch_add(1, std::memory_order_relaxed);
-                return {&candidate->value, true};
+                return {candidate, true};
             }
             ++writer.retries;
         }

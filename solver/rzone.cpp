@@ -167,7 +167,7 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
 
     if (shared_) {
         const auto [id, inserted] = internNTuple(certificate);
-        certificate.id = id;
+        certificate.id.store(id, std::memory_order_relaxed);
         indexNTuple(certificate);
         if (inserted) ++statistics_.patterns_stored;
         else ++statistics_.duplicate_patterns;
@@ -185,7 +185,8 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
     if (certificates_.size() >= std::numeric_limits<RZoneCertificateId>::max()) {
         throw std::overflow_error("RZone certificate ID space exhausted");
     }
-    certificate.id = static_cast<RZoneCertificateId>(certificates_.size() + 1);
+    certificate.id.store(static_cast<RZoneCertificateId>(certificates_.size() + 1),
+                         std::memory_order_relaxed);
     certificates_.push_back(certificate);
     ids.push_back(certificate.id);
     indexCertificate(certificate);
@@ -326,7 +327,8 @@ const RZoneCertificate* RZoneTable::find(RZoneCertificateId id) const
 {
     if (shared_) {
         const auto* record = shared_->records.find(id);
-        return record ? &record->certificate : nullptr;
+        return record && record->key.id.load(std::memory_order_acquire) == id
+            ? &record->key : nullptr;
     }
     if (id == kNoRZoneCertificate || id > certificates_.size()) return nullptr;
     return &certificates_[static_cast<std::size_t>(id - 1)];
@@ -565,7 +567,7 @@ std::optional<RZoneCertificateId> RZoneTable::liftFullBoardPlacement(
                 child->masked_board || child->depth == std::numeric_limits<unsigned>::max()) {
             return std::nullopt;
         }
-        certificate.child = std::max(certificate.child, child->id);
+        certificate.child = std::max(certificate.child, child->id.load(std::memory_order_acquire));
         certificate.depth = std::max(certificate.depth, child->depth + 1);
     }
     certificate.validated = true;

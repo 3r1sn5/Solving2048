@@ -30,6 +30,71 @@ struct Payload {
             gate->wait(workers);
     }
 };
+
+void testDirectory() {
+    struct Entry { std::uint32_t value; std::uint64_t check; };
+    constexpr unsigned writers = 8, per_writer = 64;
+    PagedDirectory<Entry> directory;
+    const std::array<std::uint32_t, 7> boundaries{
+        1, 4095, 4096, (1u << 22) - 1, 1u << 22, (1u << 22) + 4096, UINT32_MAX};
+    std::array<Entry, boundaries.size()> boundary_values{};
+    require(!directory.find(0) && !directory.find(UINT32_MAX), "nonempty fresh directory");
+    for (std::size_t i = 0; i < boundaries.size(); ++i) {
+        boundary_values[i] = {boundaries[i], ~std::uint64_t(boundaries[i])};
+        require(directory.install(boundaries[i], &boundary_values[i]) == &boundary_values[i],
+                "directory boundary installation failed");
+    }
+    bool rejected = false;
+    try { directory.install(0, &boundary_values[0]); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "directory accepted reserved ID zero");
+
+    std::array<std::array<Entry, per_writer>, writers> values{};
+    std::array<Entry, writers> candidates{};
+    std::array<Entry*, writers> winners{};
+    Gate start;
+    std::atomic<unsigned> done{0};
+    std::vector<std::thread> threads;
+    constexpr std::uint32_t shared_id = 73;
+    for (unsigned tid = 0; tid < writers; ++tid) threads.emplace_back([&, tid] {
+        candidates[tid] = {tid, ~std::uint64_t(tid)};
+        start.wait(writers + 1);
+        winners[tid] = directory.install(shared_id, &candidates[tid]);
+        for (unsigned k = 0; k < per_writer; ++k) {
+            // Different slots, pages and groups are installed concurrently.
+            const auto id = (1u << 23) + tid * (1u << 22) + k * 4096 + 17;
+            values[tid][k] = {id, ~std::uint64_t(id)};
+            require(directory.install(id, &values[tid][k]) == &values[tid][k],
+                    "directory lost a distinct insertion");
+        }
+        done.fetch_add(1, std::memory_order_release);
+    });
+    start.wait(writers + 1);
+    do {
+        for (unsigned tid = 0; tid < writers; ++tid) {
+            for (unsigned k = 0; k < per_writer; ++k) {
+                const auto id = (1u << 23) + tid * (1u << 22) + k * 4096 + 17;
+                if (const auto* value = directory.find(id))
+                    require(value->value == id && value->check == ~std::uint64_t(id),
+                            "directory exposed a partial entry");
+            }
+        }
+    } while (done.load(std::memory_order_acquire) != writers);
+    for (auto& t : threads) t.join();
+    for (auto* winner : winners)
+        require(winner == winners[0] && winner->check == ~std::uint64_t(winner->value),
+                "directory contenders observed different winners");
+    for (std::size_t i = 0; i < boundaries.size(); ++i)
+        require(directory.find(boundaries[i]) == &boundary_values[i],
+                "directory growth changed a boundary pointer");
+    for (unsigned tid = 0; tid < writers; ++tid)
+        for (unsigned k = 0; k < per_writer; ++k)
+            require(directory.find((1u << 23) + tid * (1u << 22) + k * 4096 + 17) ==
+                        &values[tid][k], "directory lost a published pointer");
+    std::cout << "Directory boundaries=" << boundaries.size()
+              << " concurrent entries=" << writers * per_writer << " stable pointers=PASS\n";
+}
+
 void testTT() {
     constexpr unsigned writers = 8, keys = 512;
     AppendTable<std::uint64_t, Payload> table(1);
@@ -139,9 +204,17 @@ void testRZ(const std::filesystem::path& snapshot) {
     for (auto& t : threads)
         t.join();
     require(owner.size() == 2 * 16 * ranks, "duplicate or missing RZ identity");
+    const auto* retained = owner.find(1);
+    const RZoneCertificate retained_copy = *retained;
+    auto another_view = owner.workerView(game);
+    require(another_view.find(1) == retained && retained->id == 1,
+            "worker views do not share the same immutable certificate");
     RzFile::save(snapshot, owner);
     RZoneTable oracle(game, 2, 3, RZoneLookupPolicy::RadixTree, true);
     RzFile::load(snapshot, oracle);
+    require(owner.find(1) == retained && retained->mask == retained_copy.mask &&
+                retained->masked_board == retained_copy.masked_board && retained->id == 1,
+            "serialization changed the retained certificate");
     for (unsigned r = 1; r <= ranks; ++r)
         for (unsigned p = 0; p < 16; ++p)
             for (auto phase : {Phase::Player, Phase::Environment}) {
@@ -160,6 +233,7 @@ int main() {
         ("solver-race-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
          ".rz");
     try {
+        testDirectory();
         testTT();
         testRZ(path);
         std::filesystem::remove(path);

@@ -368,6 +368,17 @@ all validated certificates and indexes only patterns representable by the select
 Batch openings reuse the index with their certificates.
 SGFs still record the effective mode and policy for proof/viewer compatibility.
 
+The shared static table owns each certificate once, in its append-only identity
+index. A lazy 10/10/12-bit paged directory maps every nonzero 32-bit ProofID
+directly to that stable entry, including certificates retained only as snapshot
+dependencies. Directory slots are installed once. Helpers publish the winning
+entry's atomic ID before advancing the contiguous ID prefix; the ID is excluded
+from identity hashing/equality, and all proof fields remain immutable. This
+preserves stable references, duplicate interning, child-before-parent ordering,
+and the existing `.rz`/SGF/checker formats. Witness selection and the bitmap
+continue to reference published proofs; the directory holds pointers rather
+than a second full certificate copy.
+
 The internal `RZoneMode::Generate` remains available to C++ tests. It derives
 certificates without looking them up, allowing tests to measure generation
 without changing the baseline search. Internal tests also exercise the reference lookup policies.
@@ -858,6 +869,9 @@ and transform. This checks local RZone proof obligations and index behavior,
 not the full SGF source audit. Source/binary hashes, source archives, affinity,
 topology and host load accompany the results. This measures shared data
 structures; DFS remains single-worker.
+The standalone concurrency test also checks page/group boundaries through
+`UINT32_MAX`, competing installs into one directory slot, concurrent page
+allocation, and certificate pointer stability across worker views and export.
 
 ### Continuing a batch from an existing proof sequence
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "game_api.h"
+#include "paged_directory.h"
 #include "rzone_ntuple.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -49,7 +51,9 @@ struct RZoneMatch {
 };
 
 struct RZoneCertificate {
-    RZoneCertificateId id = kNoRZoneCertificate;
+    // Only the ID is published atomically, once. It is excluded from the
+    // identity hash/equality; every other field is immutable after interning.
+    std::atomic<RZoneCertificateId> id{kNoRZoneCertificate};
     RZoneStepKind kind = RZoneStepKind::Terminal;
     Phase phase;
     unsigned winning_tile = 0;
@@ -61,6 +65,24 @@ struct RZoneCertificate {
     RZoneCertificateId child = kNoRZoneCertificate;
     unsigned depth = 0;
     bool validated = false;
+
+    RZoneCertificate() = default;
+    RZoneCertificate(const RZoneCertificate& other) noexcept { *this = other; }
+    RZoneCertificate& operator=(const RZoneCertificate& other) noexcept {
+        if (this == &other) return *this;
+        kind = other.kind;
+        phase = other.phase;
+        winning_tile = other.winning_tile;
+        mask = other.mask;
+        masked_board = other.masked_board;
+        slide = other.slide;
+        terminal_position = other.terminal_position;
+        child = other.child;
+        depth = other.depth;
+        validated = other.validated;
+        id.store(other.id.load(std::memory_order_acquire), std::memory_order_relaxed);
+        return *this;
+    }
 };
 
 // Dense IDs are part of the .rz format. A writer that races for the next ID
@@ -74,14 +96,11 @@ struct SharedRZoneProofs {
     struct Equal {
         bool operator()(const RZoneCertificate&, const RZoneCertificate&) const;
     };
-    using Identity = AppendTable<RZoneCertificate, std::atomic<RZoneCertificateId>, Hash, Equal>;
-    struct Record {
-        RZoneCertificate certificate;
-        std::atomic<RZoneCertificateId>* owner;
-    };
-    using Directory = AppendTable<RZoneCertificateId, Record>;
+    struct IdentityTag {};
+    using Identity = AppendTable<RZoneCertificate, IdentityTag, Hash, Equal>;
+    using Record = Identity::Entry;
     Identity identities{65536};
-    Directory records{65536};
+    PagedDirectory<Record> records;
     std::atomic<RZoneCertificateId> count{0};
     std::array<std::atomic<std::uint64_t>, 1024> seen_masks{};
     std::atomic<unsigned> mask_count{0};
@@ -228,7 +247,6 @@ private:
     std::shared_ptr<SharedRZoneProofs> shared_;
     RZoneNTupleIndex* ntuple_ = nullptr;
     SharedRZoneProofs::Identity::Cursor identity_cursor_;
-    SharedRZoneProofs::Directory::Cursor directory_cursor_;
     std::array<RZoneNTupleIndex::WitnessTable::Cursor, 2> witness_cursors_;
     std::pair<RZoneCertificateId, bool> internNTuple(RZoneCertificate certificate);
     RadixNodeId makeRadixNode(const RZoneCertificate& certificate, unsigned split);
