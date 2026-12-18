@@ -341,11 +341,10 @@ TtFileSummary TtFile::load(const std::filesystem::path& path, Solver& solver)
 
     decltype(solver.player_tt_) player_entries;
     decltype(solver.environment_tt_) environment_entries;
-    player_entries.reserve(static_cast<std::size_t>(player_count));
-    environment_entries.reserve(static_cast<std::size_t>(environment_count));
     std::uint64_t checksum = 0;
 
     auto readSection = [&](Phase phase, std::uint64_t count, auto& destination) {
+        Solver::TT::Cursor writer;
         for (std::uint64_t index = 0; index < count; ++index) {
             std::array<std::uint8_t, kRecordSize> bytes{};
             readExact(input, bytes.data(), bytes.size(), path);
@@ -364,9 +363,9 @@ TtFileSummary TtFile::load(const std::filesystem::path& path, Solver& solver)
             entry.selected_action = decodeWitness(record.witness);
             entry.source_transform = 0;
             entry.persistent = true;
-            const auto [found, inserted] = destination.emplace(record.board_key, std::move(entry));
+            const auto [found, inserted] = destination.insert(writer, record.board_key, std::move(entry));
             if (!inserted) {
-                if (found->second.outcome != decodeOutcome(record.outcome)) {
+                if (found->outcome != decodeOutcome(record.outcome)) {
                     fail(path, std::string(phaseName(phase)) + " contains a conflicting duplicate key");
                 }
                 fail(path, std::string(phaseName(phase)) + " contains a duplicate key");
@@ -416,7 +415,7 @@ TtFileSummary TtFile::save(const std::filesystem::path& path, const Solver& solv
         writeExact(output, provisional.data(), provisional.size(), temporary_path);
 
         auto writeSection = [&](Phase phase, const auto& source) {
-            for (const auto& [board_key, entry] : source) {
+            source.forEachQuiescent([&](auto board_key, const auto& entry) {
                 if (entry.children_total > std::numeric_limits<std::uint8_t>::max()) {
                     throw std::logic_error("TT children_total does not fit the file format");
                 }
@@ -435,7 +434,7 @@ TtFileSummary TtFile::save(const std::filesystem::path& path, const Solver& solv
                 const auto bytes = encodeRecord(record);
                 updateCrc64(checksum, bytes.data(), bytes.size());
                 writeExact(output, bytes.data(), bytes.size(), temporary_path);
-            }
+            });
         };
         writeSection(Phase::Player, solver.player_tt_);
         writeSection(Phase::Environment, solver.environment_tt_);

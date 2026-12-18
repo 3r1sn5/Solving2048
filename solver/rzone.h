@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +61,32 @@ struct RZoneCertificate {
     RZoneCertificateId child = kNoRZoneCertificate;
     unsigned depth = 0;
     bool validated = false;
+};
+
+// Dense IDs are part of the .rz format. A writer that races for the next ID
+// can finish publishing the winner before retrying its own certificate.
+struct SharedRZoneProofs {
+    struct Hash {
+        std::size_t operator()(const RZoneCertificate& c) const {
+            return c.masked_board ^ (std::uint64_t(c.mask) << 32) ^ c.child;
+        }
+    };
+    struct Equal {
+        bool operator()(const RZoneCertificate&, const RZoneCertificate&) const;
+    };
+    using Identity = AppendTable<RZoneCertificate, std::atomic<RZoneCertificateId>, Hash, Equal>;
+    struct Record {
+        RZoneCertificate certificate;
+        std::atomic<RZoneCertificateId>* owner;
+    };
+    using Directory = AppendTable<RZoneCertificateId, Record>;
+    Identity identities{65536};
+    Directory records{65536};
+    std::atomic<RZoneCertificateId> count{0};
+    std::array<std::atomic<std::uint64_t>, 1024> seen_masks{};
+    std::atomic<unsigned> mask_count{0};
+    std::once_flag initialize;
+    std::unique_ptr<RZoneNTupleIndex> index;
 };
 
 struct RZoneStatistics {
@@ -152,7 +179,10 @@ public:
         if (success) ++statistics_.active_pruning_universal_lift_successes;
     }
     const RZoneStatistics& statistics() const { return statistics_; }
-    std::size_t size() const { return certificates_.size(); }
+    // A worker view shares the static index and certificates, with private
+    // counters, allocation cursors and game access. One caller per view.
+    RZoneTable workerView(const Game& game) const;
+    std::size_t size() const { return shared_ ? shared_->count.load() : certificates_.size(); }
     unsigned winningTile() const { return winning_tile_; }
     bool usesSymmetry() const { return use_symmetry_; }
 
@@ -195,7 +225,12 @@ private:
     void indexCertificate(const RZoneCertificate& certificate);
     void indexNTuple(const RZoneCertificate& certificate);
     std::optional<RZoneMatch> lookupNTuple(const std::array<Board, 8>& candidates, Phase phase);
-    std::unique_ptr<RZoneNTupleIndex> ntuple_;
+    std::shared_ptr<SharedRZoneProofs> shared_;
+    RZoneNTupleIndex* ntuple_ = nullptr;
+    SharedRZoneProofs::Identity::Cursor identity_cursor_;
+    SharedRZoneProofs::Directory::Cursor directory_cursor_;
+    std::array<RZoneNTupleIndex::WitnessTable::Cursor, 2> witness_cursors_;
+    std::pair<RZoneCertificateId, bool> internNTuple(RZoneCertificate certificate);
     RadixNodeId makeRadixNode(const RZoneCertificate& certificate, unsigned split);
     RadixNodeId insertRadixNode(RadixNodeId node, const RZoneCertificate& certificate);
     void searchRadixNode(RadixNodeId node, Board board, std::uint8_t transform,
@@ -207,7 +242,6 @@ private:
     std::vector<RZoneCertificateId>& patternIds(const RZoneCertificate& certificate);
     std::optional<RZoneCertificateId> publish(RZoneCertificate certificate);
     bool maskContainsOnlyNonEmpty(Board board, std::uint16_t mask) const;
-    bool sameCertificate(const RZoneCertificate& lhs, const RZoneCertificate& rhs) const;
     const SlideResult* findSlide(
         const std::vector<SlideResult>& slides,
         Direction direction) const;

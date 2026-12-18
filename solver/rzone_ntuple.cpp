@@ -55,8 +55,46 @@ bool RZoneTable::canIndex(const RZoneCertificate& certificate) const
 
 void RZoneTable::prepareNTuple()
 {
-    if (lookup_policy_ == RZoneLookupPolicy::NTuple && !ntuple_)
-        ntuple_ = std::make_unique<RZoneNTupleIndex>(max_cells_);
+    if (!shared_ || ntuple_) return;
+    std::call_once(shared_->initialize, [&] {
+        shared_->index = std::make_unique<RZoneNTupleIndex>(max_cells_);
+    });
+    ntuple_ = shared_->index.get();
+}
+
+RZoneTable RZoneTable::workerView(const Game& game) const
+{
+    if (!shared_) throw std::logic_error("worker views require static nTuple lookup");
+    RZoneTable view(game, winning_tile_, max_cells_, lookup_policy_, use_symmetry_, trimming_,
+                    full_board_placement_fallback_);
+    view.shared_ = shared_;
+    view.prepareNTuple();
+    return view;
+}
+
+std::pair<RZoneCertificateId, bool> RZoneTable::internNTuple(RZoneCertificate certificate)
+{
+    auto [owner, fresh] = shared_->identities.insert(identity_cursor_, certificate, 0u);
+    for (;;) {
+        auto previous = shared_->count.load(std::memory_order_acquire);
+        const auto assigned = owner->load(std::memory_order_acquire);
+        if (assigned) {
+            if (assigned > previous) {
+                auto predecessor = assigned - 1;
+                shared_->count.compare_exchange_strong(predecessor, assigned);
+            }
+            return {assigned, fresh};
+        }
+        if (previous == UINT32_MAX) throw std::overflow_error("RZone certificate ID space exhausted");
+        certificate.id = previous + 1;
+        auto [record, inserted] = shared_->records.insert(directory_cursor_, certificate.id,
+            SharedRZoneProofs::Record{certificate, owner});
+        (void)inserted;
+        // Multiple helpers may store the same ID. The immutable winning record
+        // fixes its owner before count advances, so an ID can never be reused.
+        record->owner->store(certificate.id, std::memory_order_release);
+        shared_->count.compare_exchange_strong(previous, certificate.id);
+    }
 }
 
 RZoneNTupleIndex::RZoneNTupleIndex(unsigned max_cells)
@@ -103,7 +141,9 @@ RZoneNTupleIndex::RZoneNTupleIndex(unsigned max_cells)
             for (int p = 0; p < 16; ++p)
                 if (mask & (1u << p)) nibble_mask |= 15ull << (4 * p);
             orientations[mask] = {static_cast<unsigned>(shapes.size()), 0};
-            shapes.push_back({nibble_mask, bit_count, cells});
+            auto& group = groups[cells];
+            group.push_back(shapes.size());
+            shapes.push_back({nibble_mask, bit_count, cells, static_cast<unsigned>(group.size() - 1)});
             std::uint64_t states = 1;
             for (unsigned i = 0; i < cells; ++i)
                 states *= rank_count;
@@ -113,9 +153,10 @@ RZoneNTupleIndex::RZoneNTupleIndex(unsigned max_cells)
         }
     }
     phase_words = (bit_count + 63) / 64;
-    words.resize(2 * phase_words, 0);
-    for (auto& flags : used)
-        flags.resize(shapes.size(), false);
+    words = std::make_unique<std::atomic<std::uint64_t>[]>(2 * phase_words);
+    for (auto& phase : active)
+        for (unsigned cells = 1; cells <= max_cells; ++cells)
+            phase[cells] = std::make_unique<std::atomic<std::uint64_t>[]>((groups[cells].size() + 63) / 64);
 }
 
 void RZoneTable::indexNTuple(const RZoneCertificate& certificate)
@@ -128,41 +169,59 @@ void RZoneTable::indexNTuple(const RZoneCertificate& certificate)
     const auto key = bits.base12Key(tupleKey(raw, shape.nibble_mask));
     const auto address = shape.base + key;
     const auto phase = phaseIndex(certificate.phase);
-    RZoneNTupleIndex::Witness witness{certificate.depth, certificate.id, orientation.transform};
-    auto [it, fresh] = bits.witnesses[phase].try_emplace(address, witness);
-    if (!fresh && std::tie(certificate.depth, certificate.id) < std::tie(it->second.depth, it->second.id))
-        it->second = witness;
-    bits.words[phase * bits.phase_words + (address >> 6)] |= 1ull << (address & 63);
-    if (!bits.used[phase][orientation.shape]) {
-        bits.active[phase][shape.cells].push_back(shape);
-        bits.used[phase][orientation.shape] = true;
+    // Pack the witness ID and the transform together; depth belongs to the
+    // immutable certificate. A lookup may see either complete witness.
+    const std::uint64_t desired = (std::uint64_t{certificate.id} << 3) | orientation.transform;
+    auto* slot = bits.witnesses[phase].insert(witness_cursors_[phase], address, desired).first;
+    auto current = slot->load(std::memory_order_acquire);
+    while (current != desired) {
+        const auto* old = find(current >> 3);
+        if (std::tie(old->depth, old->id) <= std::tie(certificate.depth, certificate.id)) break;
+        if (slot->compare_exchange_weak(current, desired, std::memory_order_acq_rel)) break;
+    }
+    bits.words[phase * bits.phase_words + (address >> 6)].fetch_or(1ull << (address & 63), std::memory_order_release);
+    bits.active[phase][shape.cells][shape.group_offset / 64].fetch_or(
+        1ull << (shape.group_offset % 64), std::memory_order_release);
+    const auto mask_bit = 1ull << (certificate.mask % 64);
+    if (!(shared_->seen_masks[certificate.mask / 64].fetch_or(mask_bit, std::memory_order_relaxed) & mask_bit)) {
+        ++statistics_.masks_indexed;
+        shared_->mask_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 std::optional<RZoneMatch> RZoneTable::lookupNTuple(const std::array<Board, 8>& boards, Phase phase)
 {
-    if (!ntuple_) return std::nullopt;
+    prepareNTuple();
     const auto& bits = *ntuple_;
     const auto p = phaseIndex(phase);
-    const auto* words = bits.words.data() + p * bits.phase_words;
+    const auto* words = bits.words.get() + p * bits.phase_words;
     for (unsigned cells = 1; cells <= max_cells_; ++cells) {
         unsigned best_depth = UINT32_MAX;
         RZoneMatch best{};
-        for (const auto& shape : bits.active[p][cells]) {
-            for (std::uint8_t t = 0; t < 8; ++t) {
-                ++statistics_.lookup_masks_tested;
-                const auto key = bits.base12Key(tupleKey(boards[t].raw, shape.nibble_mask));
-                if (key == UINT32_MAX) continue;
-                const auto address = shape.base + key;
-                if (!(words[address >> 6] & (1ull << (address & 63)))) continue;
-                const auto& witness = bits.witnesses[p].at(address);
-                const auto transform = bits.query_to_stored[t][witness.transform];
-                ++statistics_.lookup_candidates;
-                ++statistics_.pattern_matches;
-                if (!best.id || std::tie(witness.depth, witness.id, transform) <
-                                    std::tie(best_depth, best.id, best.transform)) {
-                    best_depth = witness.depth;
-                    best = {witness.id, transform};
+        const auto& group = bits.groups[cells];
+        for (unsigned base = 0; base < group.size(); base += 64) {
+            auto active = bits.active[p][cells][base / 64].load(std::memory_order_acquire);
+            while (active) {
+                const auto offset = __builtin_ctzll(active);
+                active &= active - 1;
+                const auto& shape = bits.shapes[group[base + offset]];
+                for (std::uint8_t t = 0; t < 8; ++t) {
+                    ++statistics_.lookup_masks_tested;
+                    const auto key = bits.base12Key(tupleKey(boards[t].raw, shape.nibble_mask));
+                    if (key == UINT32_MAX) continue;
+                    const auto address = shape.base + key;
+                    if (!(words[address >> 6].load(std::memory_order_acquire) & (1ull << (address & 63))))
+                        continue;
+                    const auto witness = bits.witnesses[p].find(address)->load(std::memory_order_acquire);
+                    const auto* certificate = find(witness >> 3);
+                    const auto transform = bits.query_to_stored[t][witness & 7];
+                    ++statistics_.lookup_candidates;
+                    ++statistics_.pattern_matches;
+                    if (!best.id || std::tie(certificate->depth, certificate->id, transform) <
+                                        std::tie(best_depth, best.id, best.transform)) {
+                        best_depth = certificate->depth;
+                        best = {certificate->id, transform};
+                    }
                 }
             }
         }

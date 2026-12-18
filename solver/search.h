@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game_api.h"
+#include "append_table.h"
 #include "rzone.h"
 
 #include <cstddef>
@@ -117,6 +118,7 @@ struct SearchStatistics {
     std::uint64_t player_actions = 0;
     std::uint64_t placement_actions = 0;
     std::uint64_t node_limit_cutoffs = 0;
+    std::uint64_t tt_lookups = 0, tt_key_comparisons = 0, tt_cas_retries = 0;
     std::uint64_t player_tt_hits = 0;
     std::uint64_t environment_tt_hits = 0;
     std::uint64_t player_tt_stores = 0;
@@ -267,8 +269,9 @@ private:
     std::uint64_t next_trace_id_ = 0;
     bool solve_started_ = false;
     bool solve_finished_ = false;
-    std::unordered_map<std::uint64_t, TranspositionEntry> player_tt_;
-    std::unordered_map<std::uint64_t, TranspositionEntry> environment_tt_;
+    using TT = AppendTable<std::uint64_t, TranspositionEntry>;
+    TT player_tt_, environment_tt_;
+    TT::Cursor player_cursor_, environment_cursor_;
 };
 
 const char* outcomeName(Outcome outcome);

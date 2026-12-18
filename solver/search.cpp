@@ -79,7 +79,7 @@ Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progres
 void Solver::adoptPersistentProofs(Solver& completed)
 {
     if (solve_started_ || !player_tt_.empty() || !environment_tt_.empty() ||
-        !rzone_table_.certificates_.empty()) {
+        rzone_table_.size() != 0) {
         throw std::logic_error("proofs can only be adopted by a fresh Solver");
     }
     if (!completed.solve_finished_) {
@@ -100,13 +100,12 @@ void Solver::adoptPersistentProofs(Solver& completed)
     player_tt_ = std::move(completed.player_tt_);
     environment_tt_ = std::move(completed.environment_tt_);
     auto makePersistent = [](auto& table) {
-        for (auto& [board, entry] : table) {
-            (void)board;
+        table.forEachQuiescent([](auto, auto& entry) {
             entry.source_trace_id = 0;
             entry.selected_action_value.reset();
             entry.source_transform = 0;
             entry.persistent = true;
-        }
+        });
     };
     makePersistent(player_tt_);
     makePersistent(environment_tt_);
@@ -121,11 +120,13 @@ void Solver::adoptPersistentProofs(Solver& completed)
     rzone_table_.radix_nodes_ = std::move(completed.rzone_table_.radix_nodes_);
     rzone_table_.radix_roots_ = completed.rzone_table_.radix_roots_;
     completed.rzone_table_.radix_roots_ = {};
-    rzone_table_.ntuple_ = std::move(completed.rzone_table_.ntuple_);
+    rzone_table_.shared_ = std::move(completed.rzone_table_.shared_);
+    rzone_table_.ntuple_ = std::exchange(completed.rzone_table_.ntuple_, nullptr);
     rzone_table_.statistics_ = {};
     rzone_table_.statistics_.loaded_certificates =
-        rzone_table_.certificates_.size();
-    rzone_table_.statistics_.masks_indexed = rzone_table_.patterns_.size();
+        rzone_table_.size();
+    rzone_table_.statistics_.masks_indexed = rzone_table_.shared_
+        ? rzone_table_.shared_->mask_count.load() : rzone_table_.patterns_.size();
     rzone_table_.statistics_.radix_nodes = rzone_table_.radix_nodes_.empty()
         ? 0 : rzone_table_.radix_nodes_.size() - 1;
 }
@@ -159,6 +160,9 @@ SearchResult Solver::solve(Phase initial_phase)
     *root = compact_trace_->decode(root->trace_id);
     statistics_.trace_nodes = compact_trace_->nodes();
     statistics_.trace_storage_bytes = compact_trace_->capacityBytes();
+    statistics_.tt_lookups = player_cursor_.lookups + environment_cursor_.lookups;
+    statistics_.tt_key_comparisons = player_cursor_.comparisons + environment_cursor_.comparisons;
+    statistics_.tt_cas_retries = player_cursor_.retries + environment_cursor_.retries;
     result.statistics = statistics_;
     result.compact_trace = std::move(compact_trace_);
     result.root = std::move(root);
@@ -328,10 +332,10 @@ bool Solver::lookupPlayerTransposition(Board board, TraceNode& trace)
 {
     if (!options_.use_transposition_table) return false;
     const CanonicalBoard key = transpositionKey(board);
-    const auto found = player_tt_.find(key.board.raw);
-    if (found == player_tt_.end()) return false;
+    const auto* found = player_tt_.find(key.board.raw, &player_cursor_);
+    if (!found) return false;
 
-    const TranspositionEntry& entry = found->second;
+    const TranspositionEntry& entry = *found;
     if (entry.outcome != Outcome::Win) {
         throw std::logic_error("Player TT contained a non-Win entry");
     }
@@ -366,10 +370,10 @@ bool Solver::lookupEnvironmentTransposition(Board afterstate, TraceNode& trace)
 {
     if (!options_.use_transposition_table) return false;
     const CanonicalBoard key = transpositionKey(afterstate);
-    const auto found = environment_tt_.find(key.board.raw);
-    if (found == environment_tt_.end()) return false;
+    const auto* found = environment_tt_.find(key.board.raw, &environment_cursor_);
+    if (!found) return false;
 
-    const TranspositionEntry& entry = found->second;
+    const TranspositionEntry& entry = *found;
     if (entry.outcome != Outcome::Win) {
         throw std::logic_error("Environment TT contained a non-Win entry");
     }
@@ -406,8 +410,8 @@ void Solver::storePlayerTransposition(Board board, const TraceNode& trace)
     if (trace.selected_action) entry.selected_action = transformAction(*trace.selected_action, key.transform);
     entry.selected_action_value = trace.selected_action_value;
     entry.source_transform = key.transform;
-    const auto [found, inserted] = player_tt_.emplace(key.board.raw, std::move(entry));
-    if (!inserted && found->second.outcome != Outcome::Win) {
+    const auto [found, inserted] = player_tt_.insert(player_cursor_, key.board.raw, std::move(entry));
+    if (!inserted && found->outcome != Outcome::Win) {
         throw std::logic_error("Player TT contains a non-Win entry");
     }
     if (inserted) ++statistics_.player_tt_stores;
@@ -424,8 +428,8 @@ void Solver::storeEnvironmentTransposition(Board afterstate, const TraceNode& tr
     if (trace.selected_action) entry.selected_action = transformAction(*trace.selected_action, key.transform);
     entry.selected_action_value = trace.selected_action_value;
     entry.source_transform = key.transform;
-    const auto [found, inserted] = environment_tt_.emplace(key.board.raw, std::move(entry));
-    if (!inserted && found->second.outcome != Outcome::Win) {
+    const auto [found, inserted] = environment_tt_.insert(environment_cursor_, key.board.raw, std::move(entry));
+    if (!inserted && found->outcome != Outcome::Win) {
         throw std::logic_error("Environment TT contains a non-Win entry");
     }
     if (inserted) ++statistics_.environment_tt_stores;

@@ -2,7 +2,8 @@
 
 #include <array>
 #include <cstdint>
-#include <unordered_map>
+#include "append_table.h"
+#include <atomic>
 #include <vector>
 
 namespace solver2048 {
@@ -17,26 +18,22 @@ struct RZoneNTupleIndex {
     struct Shape {
         std::uint64_t nibble_mask;
         std::uint64_t base;
-        unsigned cells;
+        unsigned cells, group_offset;
     };
     struct Orientation {
         unsigned shape;
         std::uint8_t transform;
     };
-    struct Witness {
-        unsigned depth;
-        std::uint32_t id;
-        std::uint8_t transform;
-    };
-
+    using WitnessTable = AppendTable<std::uint64_t, std::atomic<std::uint64_t>>;
     std::array<Orientation, 65536> orientations{};
     std::array<std::array<std::uint8_t, 8>, 8> query_to_stored{};
     std::array<std::uint16_t, 65536> four_digits{};
     std::vector<Shape> shapes;
-    std::vector<std::uint64_t> words;
-    std::array<std::unordered_map<std::uint64_t, Witness>, 2> witnesses;
-    std::array<std::array<std::vector<Shape>, max_cells_supported + 1>, 2> active;
-    std::array<std::vector<bool>, 2> used;
+    std::array<std::vector<unsigned>, max_cells_supported + 1> groups;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> words;
+    std::array<WitnessTable, 2> witnesses{WitnessTable(65536), WitnessTable(65536)};
+    using ActiveGroups = std::array<std::unique_ptr<std::atomic<std::uint64_t>[]>, max_cells_supported + 1>;
+    std::array<ActiveGroups, 2> active;
     std::uint64_t phase_words = 0;
 
     explicit RZoneNTupleIndex(unsigned max_cells);

@@ -821,6 +821,44 @@ make solver-test
 The suite includes the complete unlimited target-8 search with TT enabled. The
 far larger unlimited raw DFS baseline (`--no-tt`) remains an opt-in benchmark.
 
+### Shared TT and static RZone stress benchmark
+
+```bash
+make solver-concurrency-test
+python3 solver/tools/run_concurrency_stress.py \
+  --output result/concurrency_stress \
+  --snapshot result/rzone_ntuple_v1_20261201/target32/32_NTuple8_connected_TT.rz
+```
+
+The output directory must be new. The runner builds `solver-concurrency-bench`,
+pins workers to distinct physical cores before using SMT siblings, and measures
+1/2/4/8/16/20/40 workers three times each. Use `--threads` to fit a smaller host.
+The complete eight-cell bitmap needs about 20.56 GiB before proof storage.
+
+TT workloads use the production `AppendTable` with the same payload fields as
+`TranspositionEntry`: read-only queries with 90% hits, 90% queries plus 10%
+duplicate insertions, the same mix on 32 hot keys per phase, and a fixed total
+of 2,097,152 unique insertions into empty tables. RZone workloads use the real
+target-32 proof snapshot: checked lookups, 90% lookups plus 10% duplicate proof
+lifting, publication on eight hot proofs, and a fixed total of 64 child-first
+proof DAG replays across eight orientations into an initially empty table.
+Replay can reject patterns that cannot be reconstructed from their masked
+boards; `rejected` counts these and dependency skips separately from published
+operations. Each new RZone trial preserves identical semantic proof identities
+across worker counts, independently of assigned numeric IDs.
+
+Timing excludes thread creation, fixture setup, bitmap allocation, snapshot I/O
+and proof audits. `trials.csv` contains raw measurements; `summary.csv` reports
+median throughput, ranges, speedup, CPU utilization and available retry counters.
+TT retry counters cover bucket-head publication, not allocator/page CAS; RZone
+CAS retry counts are not instrumented. Every timed lookup checks its result.
+RZone setup compares the whole query fixture with radix; after each growth run,
+the saved snapshot is revalidated and sampled queries must match radix in ID
+and transform. This checks local RZone proof obligations and index behavior,
+not the full SGF source audit. Source/binary hashes, source archives, affinity,
+topology and host load accompany the results. This measures shared data
+structures; DFS remains single-worker.
+
 ### Continuing a batch from an existing proof sequence
 
 `--seed-sequence PATH` loads that manifest's enabled TT/RZ snapshots once,

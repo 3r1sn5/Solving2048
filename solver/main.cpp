@@ -863,7 +863,10 @@ int main(int argc, char** argv)
                   << "placement actions: " << result.statistics.placement_actions << '\n'
                   << "node-limit cutoffs: " << result.statistics.node_limit_cutoffs << '\n';
         if (settings.use_transposition_table) {
-            std::cout << "player TT hits: " << result.statistics.player_tt_hits << '\n'
+            std::cout << "TT lookups: " << result.statistics.tt_lookups << '\n'
+                      << "TT key comparisons: " << result.statistics.tt_key_comparisons << '\n'
+                      << "TT insertion CAS retries: " << result.statistics.tt_cas_retries << '\n'
+                      << "player TT hits: " << result.statistics.player_tt_hits << '\n'
                       << "environment TT hits: " << result.statistics.environment_tt_hits << '\n'
                       << "player exact-orientation TT hits: "
                       << result.statistics.playerTtExactHits() << '\n'

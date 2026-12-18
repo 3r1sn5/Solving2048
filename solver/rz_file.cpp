@@ -597,7 +597,7 @@ DiskRecord recordFromTable(const RZoneTable& table, std::size_t index)
 
 RzFileSummary RzFile::load(const std::filesystem::path& path, RZoneTable& table)
 {
-    if (!table.certificates_.empty()) {
+    if (table.size() != 0) {
         throw std::logic_error("persistent RZone can only be loaded into an empty table");
     }
 
@@ -691,6 +691,12 @@ RzFileSummary RzFile::load(const std::filesystem::path& path, RZoneTable& table)
     table.certificates_.clear();
     table.statistics_ = {};
     for (const RZoneCertificate& certificate : certificates) {
+        if (table.shared_) {
+            const auto [id, fresh] = table.internNTuple(certificate);
+            if (!fresh || id != certificate.id) fail(path, "RZone ID mismatch on rebuild");
+            if (table.canIndex(certificate)) table.indexNTuple(certificate);
+            continue;
+        }
         table.certificates_.push_back(certificate);
         if (!table.canIndex(certificate)) continue;
         table.patternIds(certificate).push_back(certificate.id);

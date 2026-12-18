@@ -68,6 +68,7 @@ RZoneTable::RZoneTable(const Game& game,
     if (lookup_policy_ == RZoneLookupPolicy::NTuple) {
         if (!use_symmetry_ || winning_tile_ > 2048)
             throw std::invalid_argument("nTuple RZone lookup requires symmetry and winning_tile <= 2048");
+        shared_ = std::make_shared<SharedRZoneProofs>();
         max_cells_ = std::min(max_cells_, RZoneNTupleIndex::max_cells_supported);
     }
 }
@@ -118,7 +119,7 @@ bool RZoneTable::maskContainsOnlyNonEmpty(Board board, std::uint16_t mask) const
     return true;
 }
 
-bool RZoneTable::sameCertificate(
+bool SharedRZoneProofs::Equal::operator()(
     const RZoneCertificate& lhs,
     const RZoneCertificate& rhs) const
 {
@@ -164,10 +165,19 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
         return std::nullopt;
     }
 
+    if (shared_) {
+        const auto [id, inserted] = internNTuple(certificate);
+        certificate.id = id;
+        indexNTuple(certificate);
+        if (inserted) ++statistics_.patterns_stored;
+        else ++statistics_.duplicate_patterns;
+        return id;
+    }
+
     auto& ids = patternIds(certificate);
     for (const RZoneCertificateId id : ids) {
         const RZoneCertificate* existing = find(id);
-        if (existing && sameCertificate(*existing, certificate)) {
+        if (existing && SharedRZoneProofs::Equal{}(*existing, certificate)) {
             ++statistics_.duplicate_patterns;
             return id;
         }
@@ -314,6 +324,10 @@ std::optional<RZoneMatch> RZoneTable::lookupRadix(
 
 const RZoneCertificate* RZoneTable::find(RZoneCertificateId id) const
 {
+    if (shared_) {
+        const auto* record = shared_->records.find(id);
+        return record ? &record->certificate : nullptr;
+    }
     if (id == kNoRZoneCertificate || id > certificates_.size()) return nullptr;
     return &certificates_[static_cast<std::size_t>(id - 1)];
 }

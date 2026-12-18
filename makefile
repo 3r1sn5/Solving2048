@@ -99,6 +99,22 @@ solver-test: $(call make_path,$(SOLVER_TEST_OUTPUT))
 $(call make_path,$(SOLVER_TEST_OUTPUT)): $(SOLVER_TEST_SOURCES) $(PROJECT_HEADERS) makefile $(call make_path,$(BUILD_SETTINGS))
 	$(call build_program,$(STD),-O2,$(SOLVER_TEST_SOURCES))
 
+# Standalone cache races (no DFS workers). Override FLAGS to instrument with TSan.
+CONCURRENCY_TEST_OUTPUT ?= bin/solver_concurrency_tests
+CONCURRENCY_SOURCES := solver/concurrency_tests.cpp solver/rzone.cpp solver/rzone_ntuple.cpp solver/rz_file.cpp $(GAME_SOURCES)
+.PHONY: solver-concurrency-test
+solver-concurrency-test: $(call make_path,$(CONCURRENCY_TEST_OUTPUT))
+	$(call run_program,$(CONCURRENCY_TEST_OUTPUT))
+$(call make_path,$(CONCURRENCY_TEST_OUTPUT)): $(CONCURRENCY_SOURCES) $(PROJECT_HEADERS) makefile $(call make_path,$(BUILD_SETTINGS))
+	$(call build_program,$(STD),-O2,$(CONCURRENCY_SOURCES))
+
+CONCURRENCY_BENCH_OUTPUT ?= bin/solver_concurrency_bench
+CONCURRENCY_BENCH_SOURCES := solver/concurrency_bench.cpp solver/rzone.cpp solver/rzone_ntuple.cpp solver/rz_file.cpp $(GAME_SOURCES)
+.PHONY: solver-concurrency-bench
+solver-concurrency-bench: $(call make_path,$(CONCURRENCY_BENCH_OUTPUT))
+$(call make_path,$(CONCURRENCY_BENCH_OUTPUT)): $(CONCURRENCY_BENCH_SOURCES) $(PROJECT_HEADERS) makefile $(call make_path,$(BUILD_SETTINGS))
+	$(call build_program,$(STD),-O$(OLEVEL),$(CONCURRENCY_BENCH_SOURCES))
+
 proof-checker: $(call make_path,$(PROOF_CHECKER_OUTPUT))
 $(call make_path,$(PROOF_CHECKER_OUTPUT)): $(PROOF_CHECKER_SOURCES) $(PROJECT_HEADERS) makefile $(call make_path,$(BUILD_SETTINGS))
 	$(call build_program,$(STD),-O$(OLEVEL),$(PROOF_CHECKER_SOURCES))
