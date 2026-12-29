@@ -166,9 +166,9 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
     }
 
     if (shared_) {
-        const auto [id, inserted] = internNTuple(certificate);
-        certificate.id.store(id, std::memory_order_relaxed);
-        indexNTuple(certificate);
+        const auto [id, inserted, proof] = internNTuple(certificate);
+        certificate.id = id;
+        indexNTuple(certificate, proof);
         if (inserted) ++statistics_.patterns_stored;
         else ++statistics_.duplicate_patterns;
         return id;
@@ -176,7 +176,7 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
 
     auto& ids = patternIds(certificate);
     for (const RZoneCertificateId id : ids) {
-        const RZoneCertificate* existing = find(id);
+        const RZoneCertificate* existing = findStored(id);
         if (existing && SharedRZoneProofs::Equal{}(*existing, certificate)) {
             ++statistics_.duplicate_patterns;
             return id;
@@ -185,8 +185,7 @@ std::optional<RZoneCertificateId> RZoneTable::publish(RZoneCertificate certifica
     if (certificates_.size() >= std::numeric_limits<RZoneCertificateId>::max()) {
         throw std::overflow_error("RZone certificate ID space exhausted");
     }
-    certificate.id.store(static_cast<RZoneCertificateId>(certificates_.size() + 1),
-                         std::memory_order_relaxed);
+    certificate.id = static_cast<RZoneCertificateId>(certificates_.size() + 1);
     certificates_.push_back(certificate);
     ids.push_back(certificate.id);
     indexCertificate(certificate);
@@ -217,7 +216,7 @@ RZoneTable::RadixNodeId RZoneTable::insertRadixNode(
     RadixNodeId id, const RZoneCertificate& certificate)
 {
     if (!id) return makeRadixNode(certificate, 16);
-    const RZoneCertificate& key = *find(radix_nodes_[id].key);
+    const RZoneCertificate& key = *findStored(radix_nodes_[id].key);
     const unsigned mask_difference = key.mask ^ certificate.mask;
     const std::uint64_t value_difference = (key.masked_board ^ certificate.masked_board) &
         expandNibbleMask(key.mask & certificate.mask);
@@ -288,7 +287,7 @@ void RZoneTable::searchRadixNode(
         // A leaf's prefix is the entire pattern, including constrained zeros.
         ++statistics_.lookup_candidates;
         ++statistics_.pattern_matches;
-        best = find(node.best);
+        best = findStored(node.best);
         best_transform = transform;
         return;
     }
@@ -323,13 +322,19 @@ std::optional<RZoneMatch> RZoneTable::lookupRadix(
     return std::nullopt;
 }
 
-const RZoneCertificate* RZoneTable::find(RZoneCertificateId id) const
+std::optional<RZoneCertificate> RZoneTable::find(RZoneCertificateId id) const
 {
     if (shared_) {
         const auto* record = shared_->records.find(id);
-        return record && record->key.id.load(std::memory_order_acquire) == id
-            ? &record->key : nullptr;
+        if (!record || record->value.load(std::memory_order_acquire) != id) return std::nullopt;
+        return decodeProof(id, record->key);
     }
+    const auto* stored = findStored(id);
+    return stored ? std::optional<RZoneCertificate>(*stored) : std::nullopt;
+}
+
+const RZoneCertificate* RZoneTable::findStored(RZoneCertificateId id) const
+{
     if (id == kNoRZoneCertificate || id > certificates_.size()) return nullptr;
     return &certificates_[static_cast<std::size_t>(id - 1)];
 }
@@ -433,7 +438,7 @@ std::optional<RZoneCertificateId> RZoneTable::liftFixedSlide(
     RZoneCertificateId child_id)
 {
     ++statistics_.slide_lift_attempts;
-    const RZoneCertificate* child = find(child_id);
+    const auto child = find(child_id);
     if (!child || !child->validated || child->phase != Phase::Environment ||
         child->winning_tile != winning_tile_) {
         ++statistics_.slide_lift_failures;
@@ -513,7 +518,7 @@ std::optional<RZoneCertificateId> RZoneTable::liftUniversalPlacement(
     RZoneCertificateId child_id)
 {
     ++statistics_.placement_lift_attempts;
-    const RZoneCertificate* child = find(child_id);
+    const auto child = find(child_id);
     if (!child || !child->validated || child->phase != Phase::Player ||
         child->winning_tile != winning_tile_ ||
         !maskContainsOnlyNonEmpty(parent, child->mask) ||
@@ -560,14 +565,14 @@ std::optional<RZoneCertificateId> RZoneTable::liftFullBoardPlacement(
     certificate.masked_board = parent.raw;
     for (std::size_t index = 0; index < placements.size(); ++index) {
         const auto& match = children[index];
-        const auto* child = find(match.id);
+        const auto child = find(match.id);
         if (!child || !child->validated || child->phase != Phase::Player ||
             child->winning_tile != winning_tile_ || match.transform >= 8 ||
             maskedBoard(transformBoard(placements[index].board, match.transform), child->mask) !=
                 child->masked_board || child->depth == std::numeric_limits<unsigned>::max()) {
             return std::nullopt;
         }
-        certificate.child = std::max(certificate.child, child->id.load(std::memory_order_acquire));
+        certificate.child = std::max(certificate.child, child->id);
         certificate.depth = std::max(certificate.depth, child->depth + 1);
     }
     certificate.validated = true;
@@ -613,7 +618,7 @@ std::optional<RZoneMatch> RZoneTable::matchCertificateImpl(
     std::optional<std::uint8_t> preferred_transform)
 {
     ++statistics_.active_pruning_certificates_tested;
-    const RZoneCertificate* certificate = find(id);
+    const auto certificate = find(id);
     if (!certificate || !certificate->validated || certificate->phase != phase ||
         certificate->winning_tile != winning_tile_) {
         return std::nullopt;
@@ -650,13 +655,13 @@ std::optional<RZoneMatch> RZoneTable::matchCertificateImpl(
 
 void RZoneTable::recordActivePruningHit(Phase phase, const RZoneMatch& match)
 {
-    const RZoneCertificate* certificate = find(match.id);
+    const auto certificate = find(match.id);
     if (!certificate || !certificate->validated || certificate->phase != phase ||
         certificate->winning_tile != winning_tile_ || match.transform >= 8) {
         throw std::logic_error("attempted to record an invalid active-pruning RZone hit");
     }
     ++statistics_.active_pruning_full_lookups_avoided;
-    (void)recordLookupHit(certificate, phase, match.transform);
+    (void)recordLookupHit(&*certificate, phase, match.transform);
 }
 
 std::optional<RZoneMatch> RZoneTable::recordLookupHit(
@@ -665,16 +670,21 @@ std::optional<RZoneMatch> RZoneTable::recordLookupHit(
     std::uint8_t transform)
 {
     if (!certificate) return std::nullopt;
+    return recordLookupHit({certificate->id, transform}, phase, countCells(certificate->mask));
+}
+
+std::optional<RZoneMatch> RZoneTable::recordLookupHit(RZoneMatch match, Phase phase, unsigned cells)
+{
     if (phase == Phase::Player) ++statistics_.player_hits;
     else ++statistics_.environment_hits;
-    if (transform == 0) ++statistics_.exact_orientation_hits;
+    if (match.transform == 0) ++statistics_.exact_orientation_hits;
     else ++statistics_.symmetry_hits;
-    if (certificate->mask == std::numeric_limits<std::uint16_t>::max()) {
+    if (cells == 16) {
         ++statistics_.full_board_hits;
     } else {
         ++statistics_.partial_hits;
     }
-    return RZoneMatch{certificate->id, transform};
+    return match;
 }
 
 std::optional<RZoneMatch> RZoneTable::lookupFullScan(
@@ -694,7 +704,7 @@ std::optional<RZoneMatch> RZoneTable::lookupFullScan(
                 if (found == indexed.bucket->end()) continue;
                 statistics_.lookup_candidates += found->second.size();
                 for (const RZoneCertificateId id : found->second) {
-                    const RZoneCertificate* certificate = find(id);
+                    const RZoneCertificate* certificate = findStored(id);
                     if (!certificate || !certificate->validated || certificate->phase != phase ||
                         certificate->winning_tile != winning_tile_) {
                         continue;
@@ -737,7 +747,7 @@ std::optional<RZoneMatch> RZoneTable::lookupSmallestFirst(
                 statistics_.lookup_candidates += found->second.size();
 
                 for (const RZoneCertificateId id : found->second) {
-                    const RZoneCertificate* certificate = find(id);
+                    const RZoneCertificate* certificate = findStored(id);
                     if (!certificate || !certificate->validated || certificate->phase != phase ||
                         certificate->winning_tile != winning_tile_) {
                         continue;

@@ -125,10 +125,6 @@ void CompactTrace::seal(TraceNode& node)
     encodeOptional<std::uint8_t>(encoder, flags, bit, node.tt_transform);
     encodeOptional<std::uint8_t>(encoder, flags, bit, node.rzone_transform);
     encodeOptional<std::uint32_t>(encoder, flags, bit, node.rzone_certificate_id);
-    encodeOptional<std::uint8_t>(encoder, flags, bit, node.rzone_kind);
-    encodeOptional<std::uint16_t>(encoder, flags, bit, node.rzone_mask);
-    encodeOptional<std::uint64_t>(encoder, flags, bit, node.rzone_masked_board);
-    encodeOptional<std::uint32_t>(encoder, flags, bit, node.rzone_depth);
     encodeOptionalAction(encoder, flags, bit, node.incoming_action);
     encodeOptional<std::int32_t>(encoder, flags, bit, node.reward);
     encodeOptional<double>(encoder, flags, bit, node.afterstate_value);
@@ -188,10 +184,6 @@ TraceNode CompactTrace::decode(std::uint64_t id) const
     decodeOptional<std::uint8_t>(decoder, flags, bit, node.tt_transform);
     decodeOptional<std::uint8_t>(decoder, flags, bit, node.rzone_transform);
     decodeOptional<std::uint32_t>(decoder, flags, bit, node.rzone_certificate_id);
-    decodeOptional<std::uint8_t>(decoder, flags, bit, node.rzone_kind);
-    decodeOptional<std::uint16_t>(decoder, flags, bit, node.rzone_mask);
-    decodeOptional<std::uint64_t>(decoder, flags, bit, node.rzone_masked_board);
-    decodeOptional<std::uint32_t>(decoder, flags, bit, node.rzone_depth);
     decodeOptionalAction(decoder, flags, bit, node.incoming_action);
     decodeOptional<std::int32_t>(decoder, flags, bit, node.reward);
     decodeOptional<double>(decoder, flags, bit, node.afterstate_value);

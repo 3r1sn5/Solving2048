@@ -162,7 +162,7 @@ void testRZ(const std::filesystem::path& snapshot) {
     std::vector<std::thread> threads;
     auto board = [](unsigned pos, unsigned rank) { return Board{std::uint64_t(rank) << (4 * pos)}; };
     auto check_hit = [&](RZoneTable& view, Board b, Phase phase, const RZoneMatch& hit) {
-        const auto* cert = view.find(hit.id);
+        const auto cert = view.find(hit.id);
         require(cert && cert->phase == phase && cert->validated && hit.transform < 8,
                 "incomplete RZ witness");
         require(RZoneTable::maskedBoard(transformBoard(b, hit.transform), cert->mask) ==
@@ -204,17 +204,17 @@ void testRZ(const std::filesystem::path& snapshot) {
     for (auto& t : threads)
         t.join();
     require(owner.size() == 2 * 16 * ranks, "duplicate or missing RZ identity");
-    const auto* retained = owner.find(1);
+    const auto retained = owner.find(1);
     const RZoneCertificate retained_copy = *retained;
     auto another_view = owner.workerView(game);
-    require(another_view.find(1) == retained && retained->id == 1,
-            "worker views do not share the same immutable certificate");
+    require(another_view.find(1)->id == retained->id && retained->id == 1,
+            "worker views expanded a different proof ID");
     RzFile::save(snapshot, owner);
     RZoneTable oracle(game, 2, 3, RZoneLookupPolicy::RadixTree, true);
     RzFile::load(snapshot, oracle);
-    require(owner.find(1) == retained && retained->mask == retained_copy.mask &&
+    require(owner.find(1)->id == retained->id && retained->mask == retained_copy.mask &&
                 retained->masked_board == retained_copy.masked_board && retained->id == 1,
-            "serialization changed the retained certificate");
+            "serialization changed an expanded proof value");
     for (unsigned r = 1; r <= ranks; ++r)
         for (unsigned p = 0; p < 16; ++p)
             for (auto phase : {Phase::Player, Phase::Environment}) {

@@ -3,6 +3,7 @@
 #include "game_api.h"
 #include "paged_directory.h"
 #include "rzone_ntuple.h"
+#include "rzone_pattern.h"
 
 #include <array>
 #include <atomic>
@@ -51,9 +52,9 @@ struct RZoneMatch {
 };
 
 struct RZoneCertificate {
-    // Only the ID is published atomically, once. It is excluded from the
-    // identity hash/equality; every other field is immutable after interning.
-    std::atomic<RZoneCertificateId> id{kNoRZoneCertificate};
+    // Expanded value used by inference/export. Static n-tuple tables persist
+    // CompactRZoneProof instead and reconstruct this value on demand.
+    RZoneCertificateId id = kNoRZoneCertificate;
     RZoneStepKind kind = RZoneStepKind::Terminal;
     Phase phase;
     unsigned winning_tile = 0;
@@ -66,41 +67,52 @@ struct RZoneCertificate {
     unsigned depth = 0;
     bool validated = false;
 
-    RZoneCertificate() = default;
-    RZoneCertificate(const RZoneCertificate& other) noexcept { *this = other; }
-    RZoneCertificate& operator=(const RZoneCertificate& other) noexcept {
-        if (this == &other) return *this;
-        kind = other.kind;
-        phase = other.phase;
-        winning_tile = other.winning_tile;
-        mask = other.mask;
-        masked_board = other.masked_board;
-        slide = other.slide;
-        terminal_position = other.terminal_position;
-        child = other.child;
-        depth = other.depth;
-        validated = other.validated;
-        id.store(other.id.load(std::memory_order_acquire), std::memory_order_relaxed);
-        return *this;
-    }
 };
+
+struct CompactRZoneProof {
+    static constexpr std::uint64_t address_mask = (1ull << RZonePatternCodec::address_bits) - 1;
+    static constexpr std::uint64_t fallback_flag = 1ull << 63;
+    // 37 address bits, phase, original->representative orientation, kind,
+    // and slide. Terminal position comes from the reconstructed singleton mask.
+    std::uint64_t location = 0;
+    RZoneCertificateId child = 0;
+    std::uint32_t depth = 0;
+    std::uint64_t address() const { return location & address_mask; }
+    unsigned phase() const { return (location >> 37) & 1; }
+    std::uint8_t orientation() const { return (location >> 38) & 7; }
+    RZoneStepKind kind() const { return static_cast<RZoneStepKind>((location >> 41) & 3); }
+    Direction slide() const { return static_cast<Direction>((location >> 43) & 3); }
+    bool fallback() const { return location & fallback_flag; }
+};
+static_assert(sizeof(CompactRZoneProof) == 16, "compact proof must remain 16 bytes");
 
 // Dense IDs are part of the .rz format. A writer that races for the next ID
 // can finish publishing the winner before retrying its own certificate.
 struct SharedRZoneProofs {
     struct Hash {
-        std::size_t operator()(const RZoneCertificate& c) const {
-            return c.masked_board ^ (std::uint64_t(c.mask) << 32) ^ c.child;
+        std::size_t operator()(const CompactRZoneProof& c) const {
+            return c.location ^ (std::uint64_t(c.child) << 32) ^ c.depth;
         }
     };
     struct Equal {
         bool operator()(const RZoneCertificate&, const RZoneCertificate&) const;
+        bool operator()(const CompactRZoneProof& a, const CompactRZoneProof& b) const {
+            return a.location == b.location && a.child == b.child && a.depth == b.depth;
+        }
     };
-    struct IdentityTag {};
-    using Identity = AppendTable<RZoneCertificate, IdentityTag, Hash, Equal>;
+    using Identity = AppendTable<CompactRZoneProof, std::atomic<RZoneCertificateId>, Hash, Equal>;
     using Record = Identity::Entry;
     Identity identities{65536};
     PagedDirectory<Record> records;
+    struct FallbackHash {
+        std::size_t operator()(const RZonePatternData& p) const {
+            return p.masked_board ^ (std::uint64_t(p.mask) << 32);
+        }
+    };
+    // Loaded snapshot dependencies outside the codec domain. Built only while
+    // loading an empty, quiescent table; runtime publication is domain-checked.
+    std::vector<RZonePatternData> fallback_patterns;
+    std::unordered_map<RZonePatternData, std::uint32_t, FallbackHash> fallback_ids;
     std::atomic<RZoneCertificateId> count{0};
     std::array<std::atomic<std::uint64_t>, 1024> seen_masks{};
     std::atomic<unsigned> mask_count{0};
@@ -186,7 +198,8 @@ public:
         Phase phase,
         RZoneCertificateId id,
         std::optional<std::uint8_t> preferred_transform = std::nullopt);
-    const RZoneCertificate* find(RZoneCertificateId id) const;
+    // Returns an owned expanded value, never a pointer into a decoded cache.
+    std::optional<RZoneCertificate> find(RZoneCertificateId id) const;
 
     void recordActivePruningAndNode() { ++statistics_.active_pruning_and_nodes; }
     void recordActivePruningHit(Phase phase, const RZoneMatch& match);
@@ -242,13 +255,18 @@ private:
     bool canIndex(const RZoneCertificate& certificate) const;
     void prepareNTuple();
     void indexCertificate(const RZoneCertificate& certificate);
-    void indexNTuple(const RZoneCertificate& certificate);
+    void indexNTuple(const RZoneCertificate& certificate, const CompactRZoneProof* encoded = nullptr);
     std::optional<RZoneMatch> lookupNTuple(const std::array<Board, 8>& candidates, Phase phase);
     std::shared_ptr<SharedRZoneProofs> shared_;
     RZoneNTupleIndex* ntuple_ = nullptr;
     SharedRZoneProofs::Identity::Cursor identity_cursor_;
     std::array<RZoneNTupleIndex::WitnessTable::Cursor, 2> witness_cursors_;
-    std::pair<RZoneCertificateId, bool> internNTuple(RZoneCertificate certificate);
+    CompactRZoneProof encodeProof(const RZoneCertificate& certificate, bool allow_fallback);
+    RZoneCertificate decodeProof(RZoneCertificateId id, const CompactRZoneProof& proof) const;
+    struct Publication { RZoneCertificateId id; bool fresh; const CompactRZoneProof* proof; };
+    Publication internNTuple(
+        const RZoneCertificate& certificate, bool allow_fallback = false);
+    const RZoneCertificate* findStored(RZoneCertificateId id) const;
     RadixNodeId makeRadixNode(const RZoneCertificate& certificate, unsigned split);
     RadixNodeId insertRadixNode(RadixNodeId node, const RZoneCertificate& certificate);
     void searchRadixNode(RadixNodeId node, Board board, std::uint8_t transform,
@@ -275,6 +293,7 @@ private:
         const RZoneCertificate* certificate,
         Phase phase,
         std::uint8_t transform);
+    std::optional<RZoneMatch> recordLookupHit(RZoneMatch match, Phase phase, unsigned cells);
     std::optional<RZoneMatch> matchCertificateImpl(
         Board board,
         Phase phase,
@@ -289,8 +308,8 @@ private:
     bool use_symmetry_ = false;
     bool trimming_ = true;
     bool full_board_placement_fallback_ = true;
-    // IDs and returned references remain stable while later certificates are
-    // appended; certificates are immutable after publication.
+    // Reference lookup policies retain expanded certificates. Static n-tuple
+    // storage keeps only compact records in shared_->identities.
     std::deque<RZoneCertificate> certificates_;
     // A mask is counted once globally, but each phase owns its pattern bucket
     // and ordered mask list. unordered_map rehash preserves bucket addresses;

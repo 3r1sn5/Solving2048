@@ -87,12 +87,9 @@ struct TraceNode {
     std::optional<std::uint8_t> tt_transform;
     bool rzone_hit = false;
     bool rzone_symmetry_hit = false;
+    // The referenced RZone certificate owns the pattern and derivation data.
     std::optional<std::uint8_t> rzone_transform;
     std::optional<RZoneCertificateId> rzone_certificate_id;
-    std::optional<RZoneStepKind> rzone_kind;
-    std::optional<std::uint16_t> rzone_mask;
-    std::optional<std::uint64_t> rzone_masked_board;
-    std::optional<unsigned> rzone_depth;
     // Other Environment proofs derived here, distinct from the selected proof.
     // Publication into the RZone table requires retaining their SGF provenance.
     std::vector<RZoneMatch> rzone_additional_sources;
@@ -244,6 +241,8 @@ private:
         RZoneCertificateId id,
         bool hit,
         std::uint8_t transform = 0);
+    void annotateRZone(TraceNode& trace, const RZoneCertificate& certificate,
+                       bool hit, std::uint8_t transform);
     void createTerminalRZone(Board board, TraceNode& trace);
     void liftPlayerRZone(
         Board board, Direction direction, const TraceNode& child, TraceNode& trace);

@@ -129,7 +129,8 @@ def main():
     (out / 'lscpu.txt').write_text(subprocess.check_output(['lscpu'], text=True))
     (out / 'cpu_topology.csv').write_text(subprocess.check_output(['lscpu', '-p=CPU,CORE,SOCKET,NODE'], text=True))
     (out / 'memory_start.txt').write_text(Path('/proc/meminfo').read_text())
-    source_paths = ['solver/concurrency_bench.cpp', 'solver/append_table.h', 'solver/paged_directory.h', 'solver/rzone.h',
+    source_paths = ['solver/concurrency_bench.cpp', 'solver/append_table.h', 'solver/paged_directory.h',
+                    'solver/rzone_pattern.h', 'solver/rzone.h',
                     'solver/rzone.cpp', 'solver/rzone_ntuple.h', 'solver/rzone_ntuple.cpp',
                     'solver/rz_file.cpp', 'solver/game_api.cpp', 'solver/search.h', '2048.cpp',
                     'solver/tools/run_concurrency_stress.py', 'makefile']

@@ -248,7 +248,7 @@ void testRZoneCertificateLiftsAndLookup()
     const std::optional<RZoneCertificateId> terminal_id =
         table.createTerminal(terminal, Phase::Environment);
     check(terminal_id.has_value(), "winning board must create an RZone terminal certificate");
-    const RZoneCertificate* terminal_certificate = table.find(*terminal_id);
+    const auto terminal_certificate = table.find(*terminal_id);
     check(terminal_certificate && terminal_certificate->kind == RZoneStepKind::Terminal &&
               terminal_certificate->phase == Phase::Environment &&
               terminal_certificate->mask == 0x0001 && terminal_certificate->depth == 1,
@@ -258,7 +258,7 @@ void testRZoneCertificateLiftsAndLookup()
     const std::optional<RZoneCertificateId> fixed_id =
         table.liftFixedSlide(fixed_slide_parent, Direction::Left, *terminal_id);
     check(fixed_id.has_value(), "8,empty,8 must lift a left-slide terminal proof");
-    const RZoneCertificate* fixed = table.find(*fixed_id);
+    const auto fixed = table.find(*fixed_id);
     check(fixed && fixed->kind == RZoneStepKind::FixedSlide &&
               fixed->phase == Phase::Player && fixed->slide == Direction::Left &&
               fixed->mask == 0x0007 && fixed->depth == 2,
@@ -293,8 +293,8 @@ void testRZoneCertificateLiftsAndLookup()
         fixed_slide_parent, Direction::Left, *symmetry_terminal);
     check(symmetry_fixed.has_value(),
           "symmetry RZone fixture fixed-slide certificate is missing");
-    const RZoneCertificate* stored_fixed = symmetry_table.find(*symmetry_fixed);
-    const RZoneCertificate* stored_terminal = symmetry_table.find(*symmetry_terminal);
+    const auto stored_fixed = symmetry_table.find(*symmetry_fixed);
+    const auto stored_terminal = symmetry_table.find(*symmetry_terminal);
     check(stored_fixed && stored_terminal && stored_fixed->slide,
           "symmetry RZone fixture certificates are invalid");
 
@@ -376,7 +376,7 @@ void testRZoneCertificateLiftsAndLookup()
     const std::optional<RZoneCertificateId> placed_child_id =
         table.liftFixedSlide(placed_child, Direction::Left, *placed_terminal_id);
     check(placed_child_id.has_value(), "placement child must lift through its winning slide");
-    const RZoneCertificate* placed_child_certificate = table.find(*placed_child_id);
+    const auto placed_child_certificate = table.find(*placed_child_id);
     check(placed_child_certificate && placed_child_certificate->mask == 0x0003,
           "placement-child RZone should exclude the irrelevant spawned tile");
 
@@ -385,7 +385,7 @@ void testRZoneCertificateLiftsAndLookup()
         table.liftUniversalPlacement(universal_parent, *placed_child_id);
     check(universal_id.has_value(),
           "Environment proof must lift when every placement is outside the non-empty RZone");
-    const RZoneCertificate* universal = table.find(*universal_id);
+    const auto universal = table.find(*universal_id);
     check(universal && universal->kind == RZoneStepKind::UniversalPlacement &&
               universal->phase == Phase::Environment && universal->mask == 0x0003 &&
               universal->depth == 3,
@@ -1647,8 +1647,8 @@ void testPersistentRzRoundTripAndMaxCellIndexing()
               loaded.statistics().loaded_certificates == 3,
           "persistent RZone round trip changed its summary or record count");
     for (RZoneCertificateId id = 1; id <= source.size(); ++id) {
-        const RZoneCertificate* expected = source.find(id);
-        const RZoneCertificate* actual = loaded.find(id);
+        const auto expected = source.find(id);
+        const auto actual = loaded.find(id);
         check(expected && actual && actual->id == expected->id &&
                   actual->kind == expected->kind && actual->phase == expected->phase &&
                   actual->winning_tile == expected->winning_tile &&
@@ -1678,7 +1678,7 @@ void testPersistentRzRoundTripAndMaxCellIndexing()
     RZoneTable limited(game, 16, 1);
     const RzFileSummary limited_summary = RzFile::load(snapshot.path, limited);
     check(limited_summary.record_count == 3 && limited.size() == 3 &&
-              limited.find(*universal) != nullptr &&
+              limited.find(*universal).has_value() &&
               limited.statistics().masks_indexed == 1,
           "max_cells must not discard loaded records or change certificate IDs");
     const auto limited_terminal = limited.lookup(
@@ -1761,7 +1761,7 @@ void testRZonePhaseIndexesAndRelocation()
                     for (const auto phase : {Phase::Player, Phase::Environment}) {
                         std::optional<std::tuple<unsigned, unsigned, RZoneCertificateId, std::uint8_t>> best;
                         for (RZoneCertificateId id = 1; id <= source.size(); ++id) {
-                            const auto& certificate = *source.find(id);
+                            const auto certificate = *source.find(id);
                             const unsigned cells = RZoneTable::countCells(certificate.mask);
                             if (certificate.phase != phase || cells > max_cells) continue;
                             for (std::uint8_t transform = 0; transform < transforms; ++transform) {
@@ -1831,6 +1831,114 @@ void testRZoneIndexCrossOpeningHandoff()
           "phase bucket references must survive handoff and destruction of the prior Solver");
 }
 
+void testRZonePatternAddressRoundTrip()
+{
+    using solver2048::RZonePatternCodec;
+    using solver2048::RZonePatternData;
+    auto connected = [](unsigned mask) {
+        unsigned visited = 0;
+        std::vector<unsigned> pending{static_cast<unsigned>(__builtin_ctz(mask))};
+        while (!pending.empty()) {
+            const auto p = pending.back(); pending.pop_back();
+            if (visited & (1u << p)) continue;
+            visited |= 1u << p;
+            for (unsigned q = 0; q < 16; ++q)
+                if ((mask & (1u << q)) && !(visited & (1u << q)) &&
+                    ((p / 4 == q / 4 && (p + 1 == q || q + 1 == p)) ||
+                     (p + 4 == q || q + 4 == p))) pending.push_back(q);
+        }
+        return visited == mask;
+    };
+    for (unsigned mask = 1; mask < 65536; ++mask) {
+        const bool supported = RZoneTable::countCells(mask) <= 8 && connected(mask);
+        const auto empty = RZonePatternCodec::encode({0, static_cast<std::uint16_t>(mask)});
+        check(bool(empty) == supported, "codec domain differs from connected <=8 masks");
+        if (!supported) continue;
+        for (unsigned fixture = 0; fixture < 3; ++fixture) {
+            std::uint64_t raw = 0;
+            for (unsigned p = 0; p < 16; ++p)
+                if (mask & (1u << p)) raw |= std::uint64_t((p * 7 + fixture * 3) % 12) << (4 * p);
+            for (unsigned t = 0; t < 8; ++t) {
+                unsigned rotated_mask = 0;
+                for (unsigned p = 0; p < 16; ++p)
+                    if (mask & (1u << p)) rotated_mask |= 1u << solver2048::transformPosition(p, t);
+                const RZonePatternData pattern{solver2048::transformBoard(Board{raw}, t).raw,
+                                               static_cast<std::uint16_t>(rotated_mask)};
+                const auto address = RZonePatternCodec::encode(pattern);
+                check(address && address->value < RZonePatternCodec::addressCount() &&
+                          RZonePatternCodec::decode(address->value, address->orientation) == pattern,
+                      "address decoding lost ranks, constrained zeros or original orientation");
+            }
+        }
+    }
+    for (unsigned rank = 12; rank < 16; ++rank)
+        check(!RZonePatternCodec::encode({rank, 1}), "codec accepted a rank outside base12");
+    check(!RZonePatternCodec::encode({0, 0}) && !RZonePatternCodec::encode({0x10, 1}),
+          "codec accepted empty mask or outside-mask data");
+    const auto last = RZonePatternCodec::addressCount() - 1;
+    const auto decoded = RZonePatternCodec::decode(last, 0);
+    check(RZonePatternCodec::encode(decoded)->value == last,
+          "last pattern address overflowed during decoding");
+    checkThrows([&] { RZonePatternCodec::decode(last + 1, 0); }, "codec accepted an invalid address");
+    checkThrows([&] { RZonePatternCodec::decode(0, 8); }, "codec accepted an invalid orientation");
+}
+
+void testAddressProofVersionsAndLegacyRoots()
+{
+    MechanicsGame game;
+    RZoneTable source(game, 16, 16, RZoneLookupPolicy::FullScan, true);
+    const auto left_terminal = source.createTerminal(tiles({{0, 16}}), Phase::Environment);
+    const auto right_terminal = source.createTerminal(tiles({{3, 16}}), Phase::Environment);
+    const Board parent = tiles({{0, 8}, {1, 8}});
+    const auto left = source.liftFixedSlide(parent, Direction::Left, *left_terminal);
+    const auto right = source.liftFixedSlide(parent, Direction::Right, *right_terminal);
+    check(left && right && *left != *right && source.find(*left)->mask == source.find(*right)->mask,
+          "same-pattern alternate proof fixture is invalid");
+    const auto environment = source.liftUniversalPlacement(parent, *left);
+    const auto alternate_environment = source.liftUniversalPlacement(parent, *right);
+    check(environment && alternate_environment && *environment != *alternate_environment,
+          "alternate child proofs must have separate IDs");
+    const auto foreign_environment = source.createTerminal(tiles({{5, 4096}}), Phase::Environment);
+    const auto foreign_player = source.createTerminal(tiles({{5, 4096}}), Phase::Player);
+    check(foreign_environment && foreign_player, "out-of-alphabet fixture missing");
+    TemporaryRzFile snapshot, rewritten;
+    RzFile::save(snapshot.path, source);
+    RZoneTable compact(game, 16, 3, RZoneLookupPolicy::NTuple, true);
+    RZoneTable oracle(game, 16, 3, RZoneLookupPolicy::RadixTree, true);
+    RzFile::load(snapshot.path, compact);
+    RzFile::load(snapshot.path, oracle);
+    for (RZoneCertificateId id = 1; id <= source.size(); ++id) {
+        const auto a = source.find(id), b = compact.find(id);
+        check(a && b && a->id == b->id && a->kind == b->kind && a->phase == b->phase &&
+                  a->mask == b->mask && a->masked_board == b->masked_board && a->slide == b->slide &&
+                  a->terminal_position == b->terminal_position && a->child == b->child &&
+                  a->depth == b->depth && a->winning_tile == b->winning_tile && b->validated,
+              "compact/legacy expansion changed a certificate");
+    }
+    check(!compact.find(0) && !compact.find(static_cast<RZoneCertificateId>(compact.size() + 1)),
+          "compact directory accepted an absent ID");
+    for (unsigned t = 0; t < 8; ++t) {
+        for (auto phase : {Phase::Player, Phase::Environment}) {
+            const auto board = solver2048::transformBoard(parent, t);
+            const auto a = compact.lookup(board, phase), b = oracle.lookup(board, phase);
+            check(a && b && a->id == b->id && a->transform == b->transform,
+                  "compact best proof or symmetry tie differs from radix");
+        }
+    }
+    check(compact.find(*environment)->child == *left &&
+              compact.find(*alternate_environment)->child == *right &&
+              compact.find(*left)->slide == Direction::Left && compact.find(*right)->slide == Direction::Right,
+          "same-pattern proof versions overwrote an older child or action");
+    RzFile::save(rewritten.path, compact);
+    check(readFile(snapshot.path) == readFile(rewritten.path),
+          "compact proof expansion must preserve the exact legacy snapshot bytes");
+    const auto retained = compact.find(*left);
+    compact.createTerminal(tiles({{10, 32}}), Phase::Player);
+    check(retained->id == *left && retained->child == *left_terminal &&
+              compact.find(*left)->masked_board == retained->masked_board,
+          "an expanded proof value changed after another publication");
+}
+
 void testFullBoardPlacementFallback()
 {
     MechanicsGame game;
@@ -1855,7 +1963,7 @@ void testFullBoardPlacementFallback()
     }
     const auto fallback = table.liftFullBoardPlacement(parent, witnesses);
     check(fallback.has_value(), "complete branch proofs must produce a full-board fallback");
-    const auto* entry = table.find(*fallback);
+    const auto entry = table.find(*fallback);
     check(entry->kind == RZoneStepKind::FullBoardPlacement && entry->mask == 0xffff &&
               entry->masked_board == parent.raw && entry->depth == 3,
           "fallback must preserve the exact board, including empty cells");
@@ -1877,6 +1985,17 @@ void testFullBoardPlacementFallback()
     RZoneTable loaded(game, 16);
     RzFile::load(snapshot.path, loaded);
     const auto proof = RzProofTable::load(snapshot.path);
+    RZoneTable compact_loaded(game, 16, 3, RZoneLookupPolicy::NTuple, true);
+    RzFile::load(snapshot.path, compact_loaded);
+    const auto compact_fallback = compact_loaded.find(*fallback);
+    check(compact_fallback && compact_fallback->kind == entry->kind &&
+              compact_fallback->mask == entry->mask && compact_fallback->masked_board == entry->masked_board &&
+              compact_fallback->child == entry->child && compact_fallback->depth == entry->depth,
+          "compact storage discarded or changed a full-board dependency");
+    TemporaryRzFile compact_snapshot;
+    RzFile::save(compact_snapshot.path, compact_loaded);
+    check(readFile(snapshot.path) == readFile(compact_snapshot.path),
+          "expanding compact/full-board roots changed the legacy bytes");
     check(loaded.lookup(parent, Phase::Environment).has_value() &&
               proof.find(*fallback)->kind == RZoneStepKind::FullBoardPlacement,
           "both readers must validate and retain full-board proofs");
@@ -3435,10 +3554,6 @@ void testSgfActionEncodingEscapingAndOrder()
     root.expanded = true;
     root.children_total = 3;
     root.rzone_certificate_id = 7;
-    root.rzone_kind = RZoneStepKind::FixedSlide;
-    root.rzone_mask = 0x0007;
-    root.rzone_masked_board = 0x0000000000000303ull;
-    root.rzone_depth = 2;
     root.skipped_actions = {
         SearchAction::slide(Direction::Left),
         SearchAction::slide(Direction::Up),
@@ -3661,10 +3776,6 @@ void testCompactTraceRoundTrip()
         if (i & 4) node.tt_transform = i % 8;
         if (i & 8) node.rzone_transform = i % 8;
         if (i & 16) node.rzone_certificate_id = UINT32_MAX - i;
-        if (i & 32) node.rzone_kind = static_cast<RZoneStepKind>(i % 4);
-        if (i & 64) node.rzone_mask = static_cast<std::uint16_t>(i * 11);
-        if (i & 128) node.rzone_masked_board = 0xffff123400001234ULL;
-        if (i & 256) node.rzone_depth = i + 10;
         if (i & 512) node.incoming_action = SearchAction::placement(i % 16, i % 2 ? 2 : 4);
         if (i & 1024) node.reward = -static_cast<int>(i);
         if (i & 2048) node.afterstate_value = -static_cast<double>(i) * 0.125;
@@ -3691,8 +3802,7 @@ void testCompactTraceRoundTrip()
         TRACE_EQUAL(rzone_hit); TRACE_EQUAL(rzone_symmetry_hit); TRACE_EQUAL(dfs_order);
         TRACE_EQUAL(children_total); TRACE_EQUAL(tt_source_trace_id); TRACE_EQUAL(tt_key);
         TRACE_EQUAL(tt_transform); TRACE_EQUAL(rzone_transform); TRACE_EQUAL(rzone_certificate_id);
-        TRACE_EQUAL(rzone_kind); TRACE_EQUAL(rzone_mask); TRACE_EQUAL(rzone_masked_board);
-        TRACE_EQUAL(rzone_depth); TRACE_EQUAL(reward); TRACE_EQUAL(afterstate_value);
+        TRACE_EQUAL(reward); TRACE_EQUAL(afterstate_value);
         TRACE_EQUAL(action_value); TRACE_EQUAL(selected_action_value);
 #undef TRACE_EQUAL
         for (const auto& pair : {std::make_pair(node.incoming_action, decoded.incoming_action),
@@ -3885,6 +3995,8 @@ int main()
         {"runtime PCN architecture and checkpoint validation", solver2048::testRuntimePcn},
         {"PCN session, terminal targets and SGF metadata", solver2048::testPcnSolverSession},
         {"RZone certificate lifts and replay-free lookup", testRZoneCertificateLiftsAndLookup},
+        {"n-tuple pattern address round trips", testRZonePatternAddressRoundTrip},
+        {"address proof versions and legacy roots", testAddressProofVersionsAndLegacyRoots},
         {"full-board placement fallback and independent validation", testFullBoardPlacementFallback},
         {"RZone improved trimming and completion interactions", testImprovedRZoneTrimming},
         {"additional Environment RZone sources and strict provenance", testAdditionalRZoneSources},

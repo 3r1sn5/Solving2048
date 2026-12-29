@@ -492,7 +492,7 @@ std::vector<RZoneCertificate> validateRecords(
             }
 
             RZoneCertificate certificate;
-            certificate.id.store(id, std::memory_order_relaxed);
+            certificate.id = id;
             certificate.kind = decodeKind(record.kind);
             certificate.phase = decodePhase(record.phase);
             certificate.winning_tile = winning_tile;
@@ -580,7 +580,7 @@ std::vector<RZoneCertificate> validateRecords(
 
 DiskRecord recordFromTable(const RZoneTable& table, std::size_t index)
 {
-    const RZoneCertificate* found = table.find(
+    const auto found = table.find(
         static_cast<RZoneCertificateId>(index + 1));
     if (!found) throw std::logic_error("RZone table certificate IDs are not contiguous");
     const RZoneCertificate& certificate = *found;
@@ -692,9 +692,9 @@ RzFileSummary RzFile::load(const std::filesystem::path& path, RZoneTable& table)
     table.statistics_ = {};
     for (const RZoneCertificate& certificate : certificates) {
         if (table.shared_) {
-            const auto [id, fresh] = table.internNTuple(certificate);
+            const auto [id, fresh, proof] = table.internNTuple(certificate, true);
             if (!fresh || id != certificate.id) fail(path, "RZone ID mismatch on rebuild");
-            if (table.canIndex(certificate)) table.indexNTuple(certificate);
+            if (table.canIndex(certificate)) table.indexNTuple(certificate, proof);
             continue;
         }
         table.certificates_.push_back(certificate);

@@ -176,18 +176,21 @@ void Solver::annotateRZone(
     bool hit,
     std::uint8_t transform)
 {
-    const RZoneCertificate* certificate = rzone_table_.find(id);
+    const auto certificate = rzone_table_.find(id);
     if (!certificate || !certificate->validated) {
         throw std::logic_error("attempted to attach an invalid RZone certificate");
     }
+    annotateRZone(trace, *certificate, hit, transform);
+}
+
+void Solver::annotateRZone(TraceNode& trace, const RZoneCertificate& certificate,
+                           bool hit, std::uint8_t transform)
+{
+    const auto id = certificate.id;
     trace.rzone_hit = hit;
     trace.rzone_symmetry_hit = transform != 0;
     trace.rzone_transform = transform;
     trace.rzone_certificate_id = id;
-    trace.rzone_kind = certificate->kind;
-    trace.rzone_mask = certificate->mask;
-    trace.rzone_masked_board = certificate->masked_board;
-    trace.rzone_depth = certificate->depth;
     auto& additional = trace.rzone_additional_sources;
     additional.erase(std::remove_if(additional.begin(), additional.end(),
         [&](const RZoneMatch& source) {
@@ -217,8 +220,10 @@ void Solver::resolveRZoneMatch(
     trace.outcome = Outcome::Win;
     trace.terminal_reason = TerminalReason::None;
     trace.solved_by = SolvedBy::RZoneTable;
-    annotateRZone(trace, match.id, true, match.transform);
-    const RZoneCertificate* certificate = rzone_table_.find(match.id);
+    const auto certificate = rzone_table_.find(match.id);
+    if (!certificate || !certificate->validated)
+        throw std::logic_error("attempted to resolve an invalid RZone certificate");
+    annotateRZone(trace, *certificate, true, match.transform);
     if (phase == Phase::Player && certificate && certificate->slide) {
         trace.selected_action = SearchAction::slide(transformDirection(
             *certificate->slide,
@@ -256,7 +261,7 @@ void Solver::liftEnvironmentRZone(Board board, TraceNode& trace)
         const std::optional<RZoneCertificateId> id =
             rzone_table_.liftUniversalPlacement(stored_parent, *child->rzone_certificate_id);
         if (!id) continue;
-        const RZoneCertificate* candidate = rzone_table_.find(*id);
+        const auto candidate = rzone_table_.find(*id);
         if (!candidate) continue;
         trace.rzone_additional_sources.push_back({*id, transform});
         const unsigned candidate_cells = RZoneTable::countCells(candidate->mask);
@@ -640,7 +645,7 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
     unsigned active_parent_cells = 17;
     unsigned active_parent_depth = 0;
     auto considerActiveParent = [&](RZoneCertificateId id, std::uint8_t transform) {
-        const RZoneCertificate* candidate = rzone_table_.find(id);
+        const auto candidate = rzone_table_.find(id);
         if (!candidate) return;
         trace.rzone_additional_sources.push_back({id, transform});
         const unsigned candidate_cells = RZoneTable::countCells(candidate->mask);

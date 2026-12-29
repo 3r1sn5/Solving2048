@@ -368,16 +368,34 @@ all validated certificates and indexes only patterns representable by the select
 Batch openings reuse the index with their certificates.
 SGFs still record the effective mode and policy for proof/viewer compatibility.
 
-The shared static table owns each certificate once, in its append-only identity
-index. A lazy 10/10/12-bit paged directory maps every nonzero 32-bit ProofID
-directly to that stable entry, including certificates retained only as snapshot
-dependencies. Directory slots are installed once. Helpers publish the winning
-entry's atomic ID before advancing the contiguous ID prefix; the ID is excluded
-from identity hashing/equality, and all proof fields remain immutable. This
-preserves stable references, duplicate interning, child-before-parent ordering,
-and the existing `.rz`/SGF/checker formats. Witness selection and the bitmap
-continue to reference published proofs; the directory holds pointers rather
-than a second full certificate copy.
+The shared static table stores a 16-byte `CompactRZoneProof` for each actual
+proof, in its append-only identity index. Its root pattern is encoded by a
+37-bit n-tuple address and a three-bit original-to-representative orientation;
+the remaining fields retain phase, rule kind, slide, 32-bit child ID and 32-bit
+depth. Mask and masked board are reconstructed from the address, terminal
+position from the singleton mask, and winning tile from the table. The shared
+read-only shape catalog uses 147,472 bytes on the tested platform. No proof
+metadata is allocated for unused patterns and no decoded certificate cache is
+retained. `find(ID)` returns an owned, expanded certificate value.
+
+A lazy 10/10/12-bit paged directory maps every nonzero 32-bit ProofID directly
+to its stable identity entry. Helpers publish that entry's atomic ID before
+advancing the contiguous ID prefix; the compact proof itself is immutable.
+Different proofs of the same pattern keep separate IDs and children. A sparse
+address-to-best map holds atomic `(depth, ProofID)` pairs for lookup; updating
+the best proof does not discard older versions referenced by parents or SGFs.
+Lookup checks eight transformed boards and recovers the winning query-to-stored
+orientation from the selected compact proof, preserving depth/ID/transform
+tie-breaking without decoding every candidate.
+
+The codec uses the full eight-cell address layout even when the lookup bitmap
+is smaller. Snapshot dependencies outside that domain (disconnected masks,
+more than eight cells, or ranks above 11) share deduplicated roots in a sparse
+fallback store built during quiescent loading. Runtime publication remains
+restricted to indexable patterns. The `.rz`/SGF/checker formats, original
+coordinates, proof IDs and child-before-parent ordering are unchanged; export
+expands compact records on demand. Reference lookup policies still use full
+certificate records.
 
 The internal `RZoneMode::Generate` remains available to C++ tests. It derives
 certificates without looking them up, allowing tests to measure generation
@@ -871,7 +889,10 @@ topology and host load accompany the results. This measures shared data
 structures; DFS remains single-worker.
 The standalone concurrency test also checks page/group boundaries through
 `UINT32_MAX`, competing installs into one directory slot, concurrent page
-allocation, and certificate pointer stability across worker views and export.
+allocation, stable directory entry pointers, and retained expanded certificate
+values across worker views, later publication and export. Solver regressions
+also cover codec round trips across every supported mask and eight orientations,
+multiple proofs per pattern, and byte-identical legacy snapshot rewrites.
 
 ### Continuing a batch from an existing proof sequence
 

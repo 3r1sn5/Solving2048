@@ -252,7 +252,7 @@ std::vector<Query> queries(const RZoneTable& table) {
     std::vector<Query> out;
     auto add = [&](Board b) { out.push_back({b, Phase::Player}); out.push_back({b, Phase::Environment}); };
     for (RZoneCertificateId id = 1; id <= table.size(); ++id) {
-        const auto& c = *table.find(id);
+        const auto c = *table.find(id);
         const auto mask = RZoneTable::maskedBoard(Board{UINT64_MAX}, c.mask);
         for (unsigned t = 0; t < 8; ++t)
             add(transformBoard(Board{c.masked_board | (randomBoard().raw & ~mask)}, t));
@@ -361,7 +361,7 @@ void runRZ(const Options& o) {
 std::vector<std::uint64_t> proofIdentities(const RZoneTable& table) {
     std::vector<std::uint64_t> by_id(table.size() + 1);
     for (RZoneCertificateId id = 1; id <= table.size(); ++id) {
-        const auto& c = *table.find(id);
+        const auto c = *table.find(id);
         require(c.child < id, "non-topological RZ publication");
         auto hash = mix(c.masked_board) ^ mix(c.mask) ^ mix(unsigned(c.phase) + 20) ^ mix(unsigned(c.kind) + 40);
         hash ^= mix(c.slide ? unsigned(*c.slide) + 60 : 70) ^ mix(c.terminal_position + 80);
