@@ -32,6 +32,8 @@ public:
         const Solver& solver,
         const RzFileSummary* verified_prefix = nullptr);
     static RzFileSummary save(const std::filesystem::path& path, const Solver& solver);
+    // Diagnostic snapshot without SGF source binding.
+    static RzFileSummary dumpSearchSnapshot(const std::filesystem::path& path, const Solver& solver);
 };
 
 } // namespace solver2048

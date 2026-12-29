@@ -5,6 +5,7 @@
 #include "rzone.h"
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <filesystem>
@@ -103,6 +104,15 @@ struct TraceNode {
     std::vector<SearchAction> skipped_actions;
 };
 
+struct FirstAndPlacementStatistics {
+    int position;
+    unsigned tile;
+    // A completed placement with zero visited nodes was resolved by active pruning.
+    std::optional<Outcome> outcome;
+    std::uint64_t visited = 0;
+    double seconds = 0;
+};
+
 struct SearchStatistics {
     // History includes active-pruned leaves as well as visited search nodes.
     std::uint64_t trace_nodes = 0;
@@ -133,6 +143,12 @@ struct SearchStatistics {
     std::uint64_t cost_candidate_actions = 0;
     std::uint64_t cost_changed_first_nodes = 0;
     std::uint64_t base_value_evaluations = 0;
+    std::size_t first_and_tasks_started = 0;
+    std::size_t first_and_tasks_retained = 0;
+    double first_and_max_task_seconds = 0;
+    double setup_seconds = 0;
+    std::optional<Board> first_and_afterstate;
+    std::vector<FirstAndPlacementStatistics> first_and_placements;
     RZoneStatistics rzone;
 
     std::uint64_t combinedNodes() const { return player_nodes + environment_nodes; }
@@ -169,6 +185,9 @@ struct SolverOptions {
     bool rzone_active_pruning = false;
     bool rzone_trimming = true;
     bool rzone_full_board_placement_fallback = true;
+    // Experimental. Parallel calls to the supplied Game must be thread-safe.
+    unsigned first_and_workers = 1;
+    bool search_only = false;
 };
 
 struct SearchResult {
@@ -179,6 +198,7 @@ struct SearchResult {
     std::unique_ptr<TraceNode> root;
     std::optional<Direction> root_action;
     std::optional<double> root_action_value;
+    bool search_only = false;
 };
 
 enum class ProofCostOrdering { AllActions, RelativeQBand };
@@ -200,6 +220,8 @@ public:
                               ProofCostOrdering ordering,
                               double relative_q_band = 0) {
         if (solve_started_) throw std::logic_error("cost evaluator must be set before solve");
+        if (evaluator && options_.first_and_workers > 1)
+            throw std::invalid_argument("parallel first AND does not support proof-cost ordering");
         if (!std::isfinite(relative_q_band) || relative_q_band < 0)
             throw std::invalid_argument("relative Q band must be finite and nonnegative");
         proof_cost_evaluator_ = std::move(evaluator);
@@ -210,6 +232,8 @@ public:
 private:
     friend class RzFile;
     friend class TtFile;
+
+    Solver(const Game& game, SolverOptions options, ProgressCallback progress, Solver* parent);
 
     struct OrderedSlide {
         SlideResult slide;
@@ -229,6 +253,10 @@ private:
 
     Outcome solvePlayer(Board board, TraceNode& trace);
     Outcome solveEnvironment(Board afterstate, TraceNode& trace);
+    Outcome solveFirstAnd(Board afterstate, const std::vector<PlacementResult>& placements, TraceNode& trace);
+    void collectWorkerStatistics(const SearchStatistics& worker);
+    void sealChild(TraceNode& child);
+    std::unique_ptr<TraceNode> appendBranch(const CompactTrace& source, std::uint64_t id);
     void assignTraceId(TraceNode& trace);
     void visitedNode(Phase phase);
     bool lookupPlayerTransposition(Board board, TraceNode& trace);
@@ -268,9 +296,15 @@ private:
     std::uint64_t next_trace_id_ = 0;
     bool solve_started_ = false;
     bool solve_finished_ = false;
+    bool first_and_dispatched_ = false;
     using TT = AppendTable<std::uint64_t, TranspositionEntry>;
     TT player_tt_, environment_tt_;
     TT::Cursor player_cursor_, environment_cursor_;
+    // Workers borrow the owner's tables for the duration of the split.
+    Solver* parallel_parent_ = nullptr;
+    std::atomic<std::uint64_t> budget_visits_{0};
+    std::atomic<std::uint64_t>* shared_budget_ = nullptr;
+    bool over_node_limit_ = false;
 };
 
 const char* outcomeName(Outcome outcome);

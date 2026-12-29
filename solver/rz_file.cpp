@@ -803,11 +803,21 @@ RzFileSummary RzFile::load(const std::filesystem::path& path, Solver& solver)
 
 RzFileSummary RzFile::save(const std::filesystem::path& path, const Solver& solver)
 {
+    if (solver.options_.search_only) throw std::logic_error("search-only RZone has no proof history");
     if (!solver.solve_finished_) {
         throw std::logic_error("persistent RZone can only be saved after solve()");
     }
     if (solver.options_.rzone_mode == RZoneMode::Disabled) {
         throw std::logic_error("persistent RZone saving requires RZone generation or lookup");
+    }
+    return save(path, solver.rzone_table_);
+}
+
+RzFileSummary RzFile::dumpSearchSnapshot(const std::filesystem::path& path, const Solver& solver)
+{
+    if (!solver.options_.search_only || !solver.solve_finished_ ||
+        solver.options_.rzone_mode == RZoneMode::Disabled) {
+        throw std::logic_error("RZone dump requires a completed search-only solve with RZone enabled");
     }
     return save(path, solver.rzone_table_);
 }

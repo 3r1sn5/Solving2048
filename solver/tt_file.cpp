@@ -385,6 +385,7 @@ TtFileSummary TtFile::load(const std::filesystem::path& path, Solver& solver)
 
 TtFileSummary TtFile::save(const std::filesystem::path& path, const Solver& solver)
 {
+    if (solver.options_.search_only) throw std::logic_error("search-only TT has no proof history");
     if (!solver.solve_finished_) throw std::logic_error("persistent TT can only be saved after solve()");
     if (!solver.options_.use_transposition_table) {
         throw std::logic_error("persistent TT saving requires the transposition table");

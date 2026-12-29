@@ -34,6 +34,9 @@ struct CommandLine {
     std::filesystem::path openings_file;
     std::filesystem::path output_directory;
     std::filesystem::path seed_sequence;
+    std::filesystem::path search_rz_dump;
+    unsigned first_and_workers = 1;
+    bool search_only = false;
     bool verify_batch = false;
     bool sgf_path_overridden = false;
     bool tt_path_overridden = false;
@@ -84,11 +87,12 @@ CommandLine parseCommandLine(int argc, char** argv)
         const std::string option = argv[index];
         const bool takes_value = option == "--config" || option == "--initial-phase" || option == "--winning-tile" ||
                                  option == "--node-limit" || option == "--progress-interval" ||
+                                 option == "--first-and-workers" ||
                                  option == "--network" || option == "--model" || option == "--sgf" ||
                                  option == "--opening" || option == "--openings-file" ||
                                  option == "--output-dir" || option == "--seed-sequence" ||
                                  option == "--tt-file" ||
-                                 option == "--rz-file" ||
+                                 option == "--rz-file" || option == "--dump-search-rz" ||
                                  option == "--rzone-max-cells";
         const bool is_flag = option == "--tt" || option == "--no-tt" ||
                              option == "--rzone" || option == "--no-rzone" ||
@@ -101,7 +105,7 @@ CommandLine parseCommandLine(int argc, char** argv)
                              option == "--no-rzone-symmetry" ||
                              option == "--rzone-active-pruning" ||
                              option == "--no-rzone-active-pruning" ||
-                             option == "--verify";
+                             option == "--verify" || option == "--search-only";
         if (!takes_value && !is_flag) throw std::invalid_argument("unknown option: " + option);
         if (!takes_value) continue;
         if (++index >= argc) throw std::invalid_argument("missing value after " + option);
@@ -135,6 +139,12 @@ CommandLine parseCommandLine(int argc, char** argv)
             command.settings.node_limit = parseUnsigned(nextValue(), "--node-limit");
         } else if (option == "--progress-interval") {
             command.settings.progress_interval = parseUnsigned(nextValue(), "--progress-interval");
+        } else if (option == "--first-and-workers") {
+            const auto value = parseUnsigned(nextValue(), "--first-and-workers");
+            if (value < 1 || value > 32) {
+                throw std::invalid_argument("--first-and-workers must be in [1, 32]");
+            }
+            command.first_and_workers = static_cast<unsigned>(value);
         } else if (option == "--tt") {
             command.settings.use_transposition_table = true;
         } else if (option == "--no-tt") {
@@ -183,6 +193,9 @@ CommandLine parseCommandLine(int argc, char** argv)
         } else if (option == "--rz-file") {
             command.settings.rz_path = nextValue();
             command.rz_path_overridden = true;
+        } else if (option == "--dump-search-rz") {
+            command.search_rz_dump = nextValue();
+            if (command.search_rz_dump.empty()) throw std::invalid_argument("--dump-search-rz requires a path");
         } else if (option == "--network") {
             command.settings.network = nextValue();
         } else if (option == "--model") {
@@ -210,6 +223,8 @@ CommandLine parseCommandLine(int argc, char** argv)
             command.seed_sequence = nextValue();
         } else if (option == "--verify") {
             command.verify_batch = true;
+        } else if (option == "--search-only") {
+            command.search_only = true;
         }
     }
     if (!command.openings_file.empty() && !command.batch_openings.empty()) {
@@ -250,6 +265,14 @@ CommandLine parseCommandLine(int argc, char** argv)
             throw std::invalid_argument("--verify is currently a batch-mode option");
         }
     }
+    if (!command.search_rz_dump.empty() && (!command.search_only || !command.settings.use_rzone)) {
+        throw std::invalid_argument("--dump-search-rz requires --search-only and RZone enabled");
+    }
+    if (command.search_only) {
+        if (command.batchMode()) throw std::invalid_argument("--search-only requires a single opening");
+        command.settings.save_tt = false;
+        command.settings.save_rz = false;
+    }
     normalizeSolverConfig(command.settings, !command.batchMode());
     validateSolverConfig(command.settings, !command.batchMode());
     return command;
@@ -265,6 +288,9 @@ void printHelp(const char* program)
         << "  --initial-phase PHASE  player (default) or environment\n"
         << "  --winning-tile N       Override target tile from cfg\n"
         << "  --node-limit N         Override combined visited-node limit; 0 is unlimited\n"
+        << "  --first-and-workers N  Split the first AND node (default 1; shared caches require --search-only)\n"
+        << "  --search-only         Run one opening without retaining a proof trace or writing SGF/TT/RZ\n"
+        << "  --dump-search-rz PATH  Save a diagnostic .rz from --search-only without an SGF binding\n"
         << "  --progress-interval N  Print progress every N visited nodes; 0 disables\n"
         << "  --tt / --no-tt         Override exact transposition-table mode\n"
         << "  --tt-symmetry           Canonicalize TT keys over all 8 D4 symmetries\n"
@@ -302,8 +328,9 @@ void printBoard(const std::array<unsigned, 16>& tiles)
     }
 }
 
-SolverOptions solverOptions(const SolverConfig& settings)
+SolverOptions solverOptions(const CommandLine& command)
 {
+    const auto& settings = command.settings;
     SolverOptions options;
     options.winning_tile = settings.winning_tile;
     options.node_limit = settings.node_limit;
@@ -317,6 +344,8 @@ SolverOptions solverOptions(const SolverConfig& settings)
     options.rzone_active_pruning = settings.rzone_active_pruning;
     options.rzone_trimming = settings.rzone_trimming;
     options.rzone_full_board_placement_fallback = settings.rzone_full_board_placement_fallback;
+    options.first_and_workers = command.first_and_workers;
+    options.search_only = command.search_only;
     return options;
 }
 
@@ -498,7 +527,7 @@ int runBatch(const CommandLine& command, const PcnSupport& pcn)
         const auto opening_started = std::chrono::steady_clock::now();
         auto solver = std::make_unique<Solver>(
             *game,
-            solverOptions(settings),
+            solverOptions(command),
             [&, index](const SearchStatistics& statistics) {
                 const double elapsed = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - opening_started).count();
@@ -682,7 +711,7 @@ int main(int argc, char** argv)
         const SolverConfig& settings = command.settings;
 
         auto game = pcn.makeGame(settings.opening);
-        const SolverOptions options = solverOptions(settings);
+        const SolverOptions options = solverOptions(command);
 
         std::cout << "configuration: " << command.config_path.string() << '\n';
         std::cout << "initial board (" << phaseName(settings.initial_phase) << " to move):\n";
@@ -690,7 +719,8 @@ int main(int argc, char** argv)
         std::cout << "opening: " << formatOpening(settings.opening) << '\n'
                   << "winning tile: " << settings.winning_tile << '\n'
                   << "node limit: " << settings.node_limit << " (0 = unlimited)\n"
-                  << "trace storage: packed (64-bit links, in memory)\n"
+                  << "first AND workers: " << options.first_and_workers << '\n'
+                  << "trace storage: " << (options.search_only ? "disabled" : "packed (64-bit links, in memory)") << '\n'
                   << "progress interval: " << settings.progress_interval << '\n'
                   << "transposition table: " << (settings.use_transposition_table ? "enabled" : "disabled") << '\n'
                   << "TT symmetry canonicalization: "
@@ -716,8 +746,8 @@ int main(int argc, char** argv)
                   << "RZone full-board placement fallback: "
                   << (settings.rzone_full_board_placement_fallback ? "enabled" : "disabled") << '\n'
                   << "network: " << pcn.networkName() << '\n'
-                  << "model: " << pcn.modelPath() << '\n'
-                  << "SGF output: " << settings.sgf_path.string() << '\n';
+                  << "model: " << pcn.modelPath() << '\n';
+        if (!options.search_only) std::cout << "SGF output: " << settings.sgf_path.string() << '\n';
 
         auto started = std::chrono::steady_clock::now();
         Solver solver(*game, options, [&](const SearchStatistics& statistics) {
@@ -803,6 +833,15 @@ int main(int argc, char** argv)
             rz_save_elapsed = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - save_started).count();
         }
+        if (!command.search_rz_dump.empty()) {
+            const auto save_started = std::chrono::steady_clock::now();
+            const auto dump = RzFile::dumpSearchSnapshot(command.search_rz_dump, solver);
+            const double dump_seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - save_started).count();
+            std::cout << "saved search-only RZone: certificates=" << dump.record_count
+                      << " bytes=" << dump.file_size << " elapsed=" << std::fixed
+                      << std::setprecision(6) << dump_seconds << "s\n";
+        }
 
         SgfMetadata metadata;
         metadata.winning_tile = settings.winning_tile;
@@ -842,7 +881,7 @@ int main(int argc, char** argv)
         metadata.config_path = command.config_path;
         metadata.opening = settings.opening;
         pcn.annotate(metadata);
-        SgfWriter::write(settings.sgf_path, result, metadata);
+        if (!options.search_only) SgfWriter::write(settings.sgf_path, result, metadata);
         pcn.printStatistics(result.statistics, std::cout);
 
         std::cout << std::fixed << std::setprecision(6)
@@ -862,6 +901,21 @@ int main(int argc, char** argv)
                   << "player actions: " << result.statistics.player_actions << '\n'
                   << "placement actions: " << result.statistics.placement_actions << '\n'
                   << "node-limit cutoffs: " << result.statistics.node_limit_cutoffs << '\n';
+        if (options.first_and_workers > 1) {
+            std::cout << "first AND tasks started: " << result.statistics.first_and_tasks_started << '\n'
+                      << "first AND tasks retained: " << result.statistics.first_and_tasks_retained << '\n'
+                      << "first AND longest task: " << result.statistics.first_and_max_task_seconds << "s\n";
+        }
+        if (result.statistics.first_and_afterstate) {
+            std::cout << "first AND afterstate: " << std::hex
+                      << result.statistics.first_and_afterstate->raw << std::dec << '\n';
+            for (const auto& task : result.statistics.first_and_placements) {
+                const char* status = !task.outcome ? "skipped" : task.visited ? "searched" : "active_pruned";
+                std::cout << "first AND placement: " << task.tile << '@' << task.position
+                          << " status=" << status << " nodes=" << task.visited
+                          << " elapsed=" << task.seconds << "s\n";
+            }
+        }
         if (settings.use_transposition_table) {
             std::cout << "TT lookups: " << result.statistics.tt_lookups << '\n'
                       << "TT key comparisons: " << result.statistics.tt_key_comparisons << '\n'
@@ -953,8 +1007,11 @@ int main(int argc, char** argv)
                       << std::dec << " elapsed=" << std::fixed << std::setprecision(6)
                       << rz_save_elapsed << "s\n";
         }
-        std::cout << "search elapsed: " << elapsed << "s\n"
-                  << "SGF output: " << settings.sgf_path.string() << '\n';
+        std::cout << "search elapsed: " << elapsed << "s\n";
+        if (options.search_only) {
+            std::cout << "search setup elapsed: " << result.statistics.setup_seconds << "s\n";
+        }
+        if (!options.search_only) std::cout << "SGF output: " << settings.sgf_path.string() << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "solver error: " << error.what() << '\n';

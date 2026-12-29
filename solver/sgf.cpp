@@ -288,6 +288,7 @@ void SgfWriter::write(const std::filesystem::path& output_path,
                       const SearchResult& result,
                       const SgfMetadata& metadata)
 {
+    if (result.search_only) throw std::invalid_argument("search-only result has no SGF proof history");
     if (!result.root) throw std::invalid_argument("SGF result has no root");
     writeTrace(output_path, *result.root, metadata, result.compact_trace.get());
 }

@@ -2,7 +2,10 @@
 #include "compact_trace.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
@@ -54,16 +57,25 @@ std::string SearchAction::summaryToken() const
 }
 
 Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progress)
+    : Solver(game, options, std::move(progress), nullptr)
+{
+}
+
+Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progress, Solver* parent)
     : game_(game),
       options_(options),
       progress_(std::move(progress)),
-      rzone_table_(game,
+      rzone_table_(parent && parent->rzone_table_.shared_ ? parent->rzone_table_.workerView(game) :
+                   RZoneTable(game,
                    options.winning_tile,
                    options.rzone_max_cells,
                    options.rzone_mode == RZoneMode::Disabled ? RZoneLookupPolicy::FullScan : options.rzone_lookup_policy,
                    options.use_rzone_symmetry,
                    options.rzone_trimming,
-                   options.rzone_full_board_placement_fallback)
+                   options.rzone_full_board_placement_fallback)),
+      parallel_parent_(parent),
+      shared_budget_(parent ? parent->shared_budget_ :
+          options.node_limit && options.first_and_workers > 1 ? &budget_visits_ : nullptr)
 {
     if (options_.winning_tile < 2 || (options_.winning_tile & (options_.winning_tile - 1)) != 0) {
         throw std::invalid_argument("winning tile must be a power of two and at least 2");
@@ -74,6 +86,18 @@ Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progres
     if (options_.rzone_active_pruning && options_.rzone_mode != RZoneMode::Lookup) {
         throw std::invalid_argument("RZone active pruning requires lookup mode");
     }
+    if (options_.first_and_workers == 0) {
+        throw std::invalid_argument("first AND worker count must be positive");
+    }
+    if (options_.first_and_workers > 1 && !options_.search_only &&
+        (options_.use_transposition_table || options_.rzone_mode != RZoneMode::Disabled ||
+         options_.node_limit != 0)) {
+        throw std::invalid_argument("parallel first AND requires TT and RZone off and node limit 0");
+    }
+    if (options_.first_and_workers > 1 && options_.rzone_mode != RZoneMode::Disabled &&
+        options_.rzone_lookup_policy != RZoneLookupPolicy::NTuple) {
+        throw std::invalid_argument("parallel first AND requires static nTuple for shared RZone");
+    }
 }
 
 void Solver::adoptPersistentProofs(Solver& completed)
@@ -82,7 +106,7 @@ void Solver::adoptPersistentProofs(Solver& completed)
         rzone_table_.size() != 0) {
         throw std::logic_error("proofs can only be adopted by a fresh Solver");
     }
-    if (!completed.solve_finished_) {
+    if (!completed.solve_finished_ || completed.options_.search_only) {
         throw std::logic_error("proofs can only be adopted from a completed Solver");
     }
     if (options_.winning_tile != completed.options_.winning_tile ||
@@ -135,18 +159,22 @@ SearchResult Solver::solve(Phase initial_phase)
 {
     if (solve_started_) throw std::logic_error("a Solver instance can only solve once");
     // Allocate before the first node, after any batch handoff or snapshot load.
+    const auto setup_start = std::chrono::steady_clock::now();
     rzone_table_.prepareNTuple();
     solve_started_ = true;
     statistics_ = {};
     statistics_.player_tt_loaded_entries = player_tt_.size();
     statistics_.environment_tt_loaded_entries = environment_tt_.size();
     next_trace_id_ = 0;
-    compact_trace_ = std::make_shared<CompactTrace>();
+    if (!options_.search_only) compact_trace_ = std::make_shared<CompactTrace>();
     auto root = std::make_unique<TraceNode>();
     root->phase = initial_phase;
     root->dfs_order = 0;
+    statistics_.setup_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - setup_start).count();
 
     SearchResult result;
+    result.search_only = options_.search_only;
     result.outcome = initial_phase == Phase::Player
         ? solvePlayer(game_.fixedOpening(), *root)
         : solveEnvironment(game_.fixedOpening(), *root);
@@ -155,14 +183,17 @@ SearchResult Solver::solve(Phase initial_phase)
         result.root_action = root->selected_action->direction;
         result.root_action_value = root->selected_action_value;
     }
-    compact_trace_->seal(*root);
-    // Restore the root's skipped-action summary, without expanding descendants.
-    *root = compact_trace_->decode(root->trace_id);
-    statistics_.trace_nodes = compact_trace_->nodes();
-    statistics_.trace_storage_bytes = compact_trace_->capacityBytes();
-    statistics_.tt_lookups = player_cursor_.lookups + environment_cursor_.lookups;
-    statistics_.tt_key_comparisons = player_cursor_.comparisons + environment_cursor_.comparisons;
-    statistics_.tt_cas_retries = player_cursor_.retries + environment_cursor_.retries;
+    if (compact_trace_) {
+        compact_trace_->seal(*root);
+        *root = compact_trace_->decode(root->trace_id);
+        statistics_.trace_nodes = compact_trace_->nodes();
+        statistics_.trace_storage_bytes = compact_trace_->capacityBytes();
+    } else {
+        sealChild(*root);
+    }
+    statistics_.tt_lookups += player_cursor_.lookups + environment_cursor_.lookups;
+    statistics_.tt_key_comparisons += player_cursor_.comparisons + environment_cursor_.comparisons;
+    statistics_.tt_cas_retries += player_cursor_.retries + environment_cursor_.retries;
     result.statistics = statistics_;
     result.compact_trace = std::move(compact_trace_);
     result.root = std::move(root);
@@ -282,7 +313,7 @@ void Solver::liftEnvironmentRZone(Board board, TraceNode& trace)
 
 void Solver::assignTraceId(TraceNode& trace)
 {
-    if (trace.trace_id != 0) return;
+    if (!compact_trace_ || trace.trace_id != 0) return;
     if (next_trace_id_ == std::numeric_limits<std::uint64_t>::max()) {
         throw std::overflow_error("trace ID space exhausted");
     }
@@ -292,6 +323,9 @@ void Solver::assignTraceId(TraceNode& trace)
 
 void Solver::visitedNode(Phase phase)
 {
+    if (shared_budget_) {
+        over_node_limit_ = shared_budget_->fetch_add(1, std::memory_order_relaxed) >= options_.node_limit;
+    }
     if (phase == Phase::Player) {
         ++statistics_.player_nodes;
     } else {
@@ -300,8 +334,10 @@ void Solver::visitedNode(Phase phase)
     if (progress_ && options_.progress_interval != 0 &&
         statistics_.combinedNodes() % options_.progress_interval == 0) {
         statistics_.rzone = rzone_table_.statistics();
-        statistics_.trace_nodes = compact_trace_->nodes();
-        statistics_.trace_storage_bytes = compact_trace_->capacityBytes();
+        if (compact_trace_) {
+            statistics_.trace_nodes = compact_trace_->nodes();
+            statistics_.trace_storage_bytes = compact_trace_->capacityBytes();
+        }
         progress_(statistics_);
     }
 }
@@ -337,7 +373,8 @@ bool Solver::lookupPlayerTransposition(Board board, TraceNode& trace)
 {
     if (!options_.use_transposition_table) return false;
     const CanonicalBoard key = transpositionKey(board);
-    const auto* found = player_tt_.find(key.board.raw, &player_cursor_);
+    const auto& table = parallel_parent_ ? parallel_parent_->player_tt_ : player_tt_;
+    const auto* found = table.find(key.board.raw, &player_cursor_);
     if (!found) return false;
 
     const TranspositionEntry& entry = *found;
@@ -375,7 +412,8 @@ bool Solver::lookupEnvironmentTransposition(Board afterstate, TraceNode& trace)
 {
     if (!options_.use_transposition_table) return false;
     const CanonicalBoard key = transpositionKey(afterstate);
-    const auto* found = environment_tt_.find(key.board.raw, &environment_cursor_);
+    const auto& table = parallel_parent_ ? parallel_parent_->environment_tt_ : environment_tt_;
+    const auto* found = table.find(key.board.raw, &environment_cursor_);
     if (!found) return false;
 
     const TranspositionEntry& entry = *found;
@@ -415,7 +453,8 @@ void Solver::storePlayerTransposition(Board board, const TraceNode& trace)
     if (trace.selected_action) entry.selected_action = transformAction(*trace.selected_action, key.transform);
     entry.selected_action_value = trace.selected_action_value;
     entry.source_transform = key.transform;
-    const auto [found, inserted] = player_tt_.insert(player_cursor_, key.board.raw, std::move(entry));
+    auto& table = parallel_parent_ ? parallel_parent_->player_tt_ : player_tt_;
+    const auto [found, inserted] = table.insert(player_cursor_, key.board.raw, std::move(entry));
     if (!inserted && found->outcome != Outcome::Win) {
         throw std::logic_error("Player TT contains a non-Win entry");
     }
@@ -433,7 +472,8 @@ void Solver::storeEnvironmentTransposition(Board afterstate, const TraceNode& tr
     if (trace.selected_action) entry.selected_action = transformAction(*trace.selected_action, key.transform);
     entry.selected_action_value = trace.selected_action_value;
     entry.source_transform = key.transform;
-    const auto [found, inserted] = environment_tt_.insert(environment_cursor_, key.board.raw, std::move(entry));
+    auto& table = parallel_parent_ ? parallel_parent_->environment_tt_ : environment_tt_;
+    const auto [found, inserted] = table.insert(environment_cursor_, key.board.raw, std::move(entry));
     if (!inserted && found->outcome != Outcome::Win) {
         throw std::logic_error("Environment TT contains a non-Win entry");
     }
@@ -442,6 +482,7 @@ void Solver::storeEnvironmentTransposition(Board afterstate, const TraceNode& tr
 
 bool Solver::atNodeLimit() const
 {
+    if (shared_budget_) return over_node_limit_;
     return options_.node_limit != 0 &&
            statistics_.combinedNodes() > options_.node_limit;
 }
@@ -581,7 +622,7 @@ Outcome Solver::solvePlayer(Board board, TraceNode& trace)
         } else {
             child_outcome = solveEnvironment(action.slide.afterstate, *child);
         }
-        compact_trace_->seal(*child);
+        sealChild(*child);
         trace.children.push_back(std::move(child));
 
         if (child_outcome == Outcome::Win) {
@@ -635,6 +676,21 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
     trace.children_total = placements.size();
     statistics_.placement_actions += placements.size();
 
+    const bool first_and = !first_and_dispatched_;
+    const bool measure_placements = first_and && options_.search_only && !parallel_parent_;
+    if (measure_placements) {
+        statistics_.first_and_afterstate = afterstate;
+        for (const auto& placement : placements) {
+            statistics_.first_and_placements.push_back({placement.position, placement.tile, std::nullopt});
+        }
+    }
+    if (first_and) {
+        first_and_dispatched_ = true;
+        if (options_.first_and_workers > 1 && placements.size() > 1) {
+            return solveFirstAnd(afterstate, placements, trace);
+        }
+    }
+
     bool has_unknown = false;
     std::vector<std::optional<RZoneMatch>> active_matches(placements.size());
     std::unordered_set<std::uint64_t> observed_certificates;
@@ -666,6 +722,9 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
 
     for (std::size_t index = 0; index < placements.size(); ++index) {
         const PlacementResult& placement = placements[index];
+        const auto nodes_before = measure_placements ? statistics_.combinedNodes() : 0;
+        const auto started = measure_placements ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
         auto child = std::make_unique<TraceNode>();
         child->phase = Phase::Player;
         child->dfs_order = index;
@@ -680,7 +739,13 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
         } else {
             child_outcome = solvePlayer(placement.board, *child);
         }
-        compact_trace_->seal(*child);
+        if (measure_placements) {
+            auto& measured = statistics_.first_and_placements[index];
+            measured.outcome = child_outcome;
+            measured.visited = statistics_.combinedNodes() - nodes_before;
+            measured.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        }
+        sealChild(*child);
         trace.children.push_back(std::move(child));
         const TraceNode& resolved_child = *trace.children.back();
 
@@ -761,6 +826,151 @@ Outcome Solver::solveEnvironment(Board afterstate, TraceNode& trace)
             }
         }
     }
+    storeEnvironmentTransposition(afterstate, trace);
+    return trace.outcome;
+}
+
+std::unique_ptr<TraceNode> Solver::appendBranch(const CompactTrace& source, std::uint64_t id)
+{
+    auto node = std::make_unique<TraceNode>(source.decode(id));
+    node->trace_id = 0;
+    assignTraceId(*node);
+    for (auto child = source.firstChild(id); child; child = source.nextSibling(child)) {
+        node->children.push_back(appendBranch(source, child));
+    }
+    compact_trace_->seal(*node);
+    return node;
+}
+
+void Solver::sealChild(TraceNode& child)
+{
+    if (compact_trace_) {
+        compact_trace_->seal(child);
+    } else {
+        child.children.clear();
+        child.skipped_actions.clear();
+        child.rzone_additional_sources.clear();
+    }
+}
+
+void Solver::collectWorkerStatistics(const SearchStatistics& worker)
+{
+    using S = SearchStatistics;
+    for (auto field : {
+        &S::player_nodes, &S::environment_nodes, &S::player_actions, &S::placement_actions,
+        &S::node_limit_cutoffs, &S::tt_lookups, &S::tt_key_comparisons, &S::tt_cas_retries,
+        &S::player_tt_hits, &S::environment_tt_hits, &S::player_tt_stores, &S::environment_tt_stores,
+        &S::player_tt_symmetry_hits, &S::environment_tt_symmetry_hits,
+        &S::player_persistent_tt_hits, &S::environment_persistent_tt_hits, &S::base_value_evaluations
+    }) {
+        statistics_.*field += worker.*field;
+    }
+
+    using R = RZoneStatistics;
+    auto& rzone = rzone_table_.statistics_;
+    for (auto field : {
+        &R::terminal_certificates, &R::slide_lift_attempts, &R::slide_lift_successes,
+        &R::slide_lift_failures, &R::trim_attempts, &R::trim_cells_removed, &R::trimmed_certificates,
+        &R::placement_lift_attempts, &R::placement_lift_successes, &R::placement_lift_blocked,
+        &R::full_board_placement_certificates, &R::patterns_stored, &R::duplicate_patterns,
+        &R::lookups, &R::masks_indexed, &R::lookup_masks_tested, &R::lookup_candidates,
+        &R::pattern_matches, &R::lookup_early_exits, &R::player_hits, &R::environment_hits,
+        &R::exact_orientation_hits, &R::symmetry_hits, &R::lookup_transforms_tested,
+        &R::partial_hits, &R::full_board_hits, &R::active_pruning_and_nodes,
+        &R::active_pruning_certificates_tested, &R::active_pruning_transform_tests,
+        &R::active_pruning_children_matched, &R::active_pruning_full_lookups_avoided,
+        &R::active_pruning_and_nodes_closed, &R::active_pruning_universal_lift_attempts,
+        &R::active_pruning_universal_lift_successes
+    }) {
+        rzone.*field += worker.rzone.*field;
+    }
+}
+
+Outcome Solver::solveFirstAnd(Board afterstate, const std::vector<PlacementResult>& placements, TraceNode& trace)
+{
+    struct Branch {
+        std::shared_ptr<const CompactTrace> history;
+        std::unique_ptr<TraceNode> summary;
+        std::uint64_t visited = 0;
+        double seconds = 0;
+    };
+    std::vector<Branch> branches(placements.size());
+    std::atomic<std::size_t> next{0};
+    std::atomic<std::size_t> first_loss{placements.size()};
+    SolverOptions serial_options = options_;
+    serial_options.first_and_workers = 1;
+
+    auto run = [&] {
+        Solver worker(game_, serial_options, {}, this);
+        while (true) {
+            const auto index = next.fetch_add(1);
+            if (index >= first_loss.load()) break;
+            const auto& placement = placements[index];
+            worker.next_trace_id_ = 0;
+            if (!serial_options.search_only) worker.compact_trace_ = std::make_shared<CompactTrace>();
+            auto child = std::make_unique<TraceNode>();
+            child->dfs_order = index;
+            child->incoming_action = SearchAction::placement(placement.position, placement.tile);
+            const auto nodes_before = worker.statistics_.combinedNodes();
+            const auto started = std::chrono::steady_clock::now();
+            const auto outcome = worker.solvePlayer(placement.board, *child);
+            const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started);
+            if (outcome == Outcome::Loss) {
+                auto cutoff = first_loss.load();
+                while (index < cutoff && !first_loss.compare_exchange_weak(cutoff, index)) {}
+            }
+            worker.sealChild(*child);
+            branches[index] = {std::move(worker.compact_trace_), std::move(child),
+                               worker.statistics_.combinedNodes() - nodes_before, elapsed.count()};
+        }
+        auto stats = worker.statistics_;
+        stats.rzone = worker.rzone_table_.statistics();
+        stats.tt_lookups = worker.player_cursor_.lookups + worker.environment_cursor_.lookups;
+        stats.tt_key_comparisons = worker.player_cursor_.comparisons + worker.environment_cursor_.comparisons;
+        stats.tt_cas_retries = worker.player_cursor_.retries + worker.environment_cursor_.retries;
+        return stats;
+    };
+    const auto worker_count = std::min<std::size_t>(options_.first_and_workers, placements.size());
+    std::vector<std::future<SearchStatistics>> workers;
+    workers.reserve(worker_count);
+    for (std::size_t i = 0; i < worker_count; ++i) {
+        workers.push_back(std::async(std::launch::async, run));
+    }
+    for (auto& worker : workers) collectWorkerStatistics(worker.get());
+
+    // Count speculative search work, even when its trace is outside the SGF prefix.
+    for (std::size_t index = 0; index < branches.size(); ++index) {
+        const auto& branch = branches[index];
+        if (!branch.summary) continue;
+        ++statistics_.first_and_tasks_started;
+        statistics_.first_and_max_task_seconds = std::max(statistics_.first_and_max_task_seconds, branch.seconds);
+        if (!statistics_.first_and_placements.empty()) {
+            auto& measured = statistics_.first_and_placements[index];
+            measured.outcome = branch.summary->outcome;
+            measured.visited = branch.visited;
+            measured.seconds = branch.seconds;
+        }
+    }
+
+    const auto loss_index = first_loss.load();
+    const auto retained = loss_index < placements.size() ? loss_index + 1 : placements.size();
+    statistics_.first_and_tasks_retained = retained;
+    trace.outcome = Outcome::Win;
+    for (std::size_t index = 0; index < retained; ++index) {
+        auto& branch = branches[index];
+        auto child = branch.history ? appendBranch(*branch.history, 1) : std::move(branch.summary);
+        if (child->outcome != Outcome::Win) trace.outcome = child->outcome;
+        trace.children.push_back(std::move(child));
+        branches[index].history.reset();
+    }
+    if (loss_index < placements.size()) {
+        trace.selected_action = trace.children.back()->incoming_action;
+        for (std::size_t index = retained; index < placements.size(); ++index) {
+            trace.skipped_actions.push_back(
+                SearchAction::placement(placements[index].position, placements[index].tile));
+        }
+    }
+    if (trace.outcome == Outcome::Win) liftEnvironmentRZone(afterstate, trace);
     storeEnvironmentTransposition(afterstate, trace);
     return trace.outcome;
 }
