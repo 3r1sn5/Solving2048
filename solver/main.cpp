@@ -37,6 +37,8 @@ struct CommandLine {
     std::filesystem::path search_rz_dump;
     unsigned first_and_workers = 1;
     bool search_only = false;
+    std::uint64_t loss_tt_mib = 0;
+    bool loss_tt_unbounded = false;
     bool verify_batch = false;
     bool sgf_path_overridden = false;
     bool tt_path_overridden = false;
@@ -87,7 +89,7 @@ CommandLine parseCommandLine(int argc, char** argv)
         const std::string option = argv[index];
         const bool takes_value = option == "--config" || option == "--initial-phase" || option == "--winning-tile" ||
                                  option == "--node-limit" || option == "--progress-interval" ||
-                                 option == "--first-and-workers" ||
+                                 option == "--first-and-workers" || option == "--loss-tt-mib" ||
                                  option == "--network" || option == "--model" || option == "--sgf" ||
                                  option == "--opening" || option == "--openings-file" ||
                                  option == "--output-dir" || option == "--seed-sequence" ||
@@ -105,7 +107,8 @@ CommandLine parseCommandLine(int argc, char** argv)
                              option == "--no-rzone-symmetry" ||
                              option == "--rzone-active-pruning" ||
                              option == "--no-rzone-active-pruning" ||
-                             option == "--verify" || option == "--search-only";
+                             option == "--verify" || option == "--search-only" || option == "--loss-tt" ||
+                             option == "--loss-tt-unbounded";
         if (!takes_value && !is_flag) throw std::invalid_argument("unknown option: " + option);
         if (!takes_value) continue;
         if (++index >= argc) throw std::invalid_argument("missing value after " + option);
@@ -145,6 +148,15 @@ CommandLine parseCommandLine(int argc, char** argv)
                 throw std::invalid_argument("--first-and-workers must be in [1, 32]");
             }
             command.first_and_workers = static_cast<unsigned>(value);
+        } else if (option == "--loss-tt") {
+            if (!command.loss_tt_mib) command.loss_tt_mib = 64;
+        } else if (option == "--loss-tt-unbounded") {
+            command.loss_tt_unbounded = true;
+        } else if (option == "--loss-tt-mib") {
+            command.loss_tt_mib = parseUnsigned(nextValue(), "--loss-tt-mib");
+            if (!command.loss_tt_mib) {
+                throw std::invalid_argument("--loss-tt-mib requires a positive power of two");
+            }
         } else if (option == "--tt") {
             command.settings.use_transposition_table = true;
         } else if (option == "--no-tt") {
@@ -293,6 +305,9 @@ void printHelp(const char* program)
         << "  --dump-search-rz PATH  Save a diagnostic .rz from --search-only without an SGF binding\n"
         << "  --progress-interval N  Print progress every N visited nodes; 0 disables\n"
         << "  --tt / --no-tt         Override exact transposition-table mode\n"
+        << "  --loss-tt              Cache proven losses in 64 MiB (requires --search-only and TT)\n"
+        << "  --loss-tt-mib N        Enable Loss TT with N MiB total (positive power of two)\n"
+        << "  --loss-tt-unbounded    Retain all proven losses in memory (requires --search-only and TT)\n"
         << "  --tt-symmetry           Canonicalize TT keys over all 8 D4 symmetries\n"
         << "  --no-tt-symmetry        Use exact board orientation\n"
         << "  --load-tt / --no-load-tt  Load or skip the persistent TT snapshot\n"
@@ -346,6 +361,8 @@ SolverOptions solverOptions(const CommandLine& command)
     options.rzone_full_board_placement_fallback = settings.rzone_full_board_placement_fallback;
     options.first_and_workers = command.first_and_workers;
     options.search_only = command.search_only;
+    options.loss_tt_mib = command.loss_tt_mib;
+    options.loss_tt_unbounded = command.loss_tt_unbounded;
     return options;
 }
 
@@ -704,6 +721,8 @@ int main(int argc, char** argv)
             printHelp(argv[0]);
             return 0;
         }
+        const SolverOptions options = solverOptions(command);
+        options.validateLossTt();
         const PcnSupport pcn(command.settings);
         pcn.printConfiguration(std::cout);
         if (command.batchMode()) return runBatch(command, pcn);
@@ -711,7 +730,6 @@ int main(int argc, char** argv)
         const SolverConfig& settings = command.settings;
 
         auto game = pcn.makeGame(settings.opening);
-        const SolverOptions options = solverOptions(command);
 
         std::cout << "configuration: " << command.config_path.string() << '\n';
         std::cout << "initial board (" << phaseName(settings.initial_phase) << " to move):\n";
@@ -747,7 +765,13 @@ int main(int argc, char** argv)
                   << (settings.rzone_full_board_placement_fallback ? "enabled" : "disabled") << '\n'
                   << "network: " << pcn.networkName() << '\n'
                   << "model: " << pcn.modelPath() << '\n';
-        if (!options.search_only) std::cout << "SGF output: " << settings.sgf_path.string() << '\n';
+        if (options.loss_tt_unbounded) {
+            std::cout << "Loss TT: unbounded (AppendTable)\n";
+        } else if (options.search_only) {
+            std::cout << "Loss TT MiB: " << options.loss_tt_mib << '\n';
+        } else {
+            std::cout << "SGF output: " << settings.sgf_path.string() << '\n';
+        }
 
         auto started = std::chrono::steady_clock::now();
         Solver solver(*game, options, [&](const SearchStatistics& statistics) {
@@ -755,8 +779,13 @@ int main(int argc, char** argv)
             std::cerr << "progress: visited=" << statistics.combinedNodes()
                       << " player_visited=" << statistics.player_nodes
                       << " environment_visited=" << statistics.environment_nodes
-                      << " tt_hits=" << statistics.ttHits()
-                      << " rzone_hits=" << statistics.rzone.hits()
+                      << " tt_hits=" << statistics.ttHits();
+            if (options.lossTtEnabled()) {
+                std::cerr << " loss_tt_hits=" << statistics.lossTtHits()
+                          << " loss_tt_stores=" << statistics.lossTtStores()
+                          << " loss_tt_replacements=" << statistics.loss_tt_replacements;
+            }
+            std::cerr << " rzone_hits=" << statistics.rzone.hits()
                       << " trace_nodes=" << statistics.trace_nodes
                       << " trace_bytes=" << statistics.trace_storage_bytes
                       << " elapsed=" << std::fixed << std::setprecision(3) << elapsed << "s\n";
@@ -915,6 +944,15 @@ int main(int argc, char** argv)
                           << " status=" << status << " nodes=" << task.visited
                           << " elapsed=" << task.seconds << "s\n";
             }
+        }
+        if (options.lossTtEnabled()) {
+            const auto& stats = result.statistics;
+            std::cout << "player Loss TT hits: " << stats.player_loss_tt_hits << '\n'
+                      << "environment Loss TT hits: " << stats.environment_loss_tt_hits << '\n'
+                      << "player Loss TT stores: " << stats.player_loss_tt_stores << '\n'
+                      << "environment Loss TT stores: " << stats.environment_loss_tt_stores << '\n'
+                      << "Loss TT replacements: " << stats.loss_tt_replacements << '\n'
+                      << "Loss TT entries: " << stats.lossTtEntries() << '\n';
         }
         if (settings.use_transposition_table) {
             std::cout << "TT lookups: " << result.statistics.tt_lookups << '\n'

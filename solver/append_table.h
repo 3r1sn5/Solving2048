@@ -11,6 +11,14 @@
 
 namespace solver2048 {
 
+// Board encodings share many low bits. Mix before reducing to a bucket.
+inline std::uint64_t mixTableHash(std::uint64_t h)
+{
+    h = (h ^ (h >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    h = (h ^ (h >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return h ^ (h >> 31);
+}
+
 // Append-only separate chaining. Each simultaneous caller owns its Cursor.
 // Move, traversal for serialization, and destruction require quiescence.
 template <class Key, class Value, class Hash = std::hash<Key>, class Equal = std::equal_to<Key>>
@@ -20,7 +28,7 @@ class AppendTable {
     // without making another copy. Fields used by Hash/Equal never change.
     struct Entry {
         Key key;
-        Value value;
+        [[no_unique_address]] Value value;
         Entry* next;
         template <class... Args>
         Entry(const Key& k, Entry* n, Args&&... args)
@@ -59,11 +67,7 @@ class AppendTable {
     inline static std::atomic<std::uint64_t> next_generation{1};
     std::unique_ptr<State> state_;
     std::size_t bucket(const Key& key) const {
-        // Board encodings share many low bits; mix before reducing to a bucket.
-        std::uint64_t h = Hash{}(key);
-        h = (h ^ (h >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        h = (h ^ (h >> 27)) * UINT64_C(0x94d049bb133111eb);
-        return (h ^ (h >> 31)) & state_->mask;
+        return mixTableHash(Hash{}(key)) & state_->mask;
     }
 
   public:

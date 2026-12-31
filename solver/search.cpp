@@ -56,6 +56,21 @@ std::string SearchAction::summaryToken() const
     return name() + "(" + std::to_string(sgfId()) + ")";
 }
 
+void SolverOptions::validateLossTt() const
+{
+    if (!lossTtEnabled()) return;
+    if (loss_tt_unbounded && loss_tt_mib) {
+        throw std::invalid_argument("--loss-tt-unbounded conflicts with --loss-tt and --loss-tt-mib");
+    }
+    if (!search_only || !use_transposition_table) {
+        throw std::invalid_argument("Loss TT requires --search-only and an enabled TT");
+    }
+    if (loss_tt_mib && ((loss_tt_mib & (loss_tt_mib - 1)) ||
+                        loss_tt_mib > (std::numeric_limits<std::size_t>::max() >> 20))) {
+        throw std::invalid_argument("Loss TT size must be a power of two in MiB that fits in memory");
+    }
+}
+
 Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progress)
     : Solver(game, options, std::move(progress), nullptr)
 {
@@ -82,6 +97,12 @@ Solver::Solver(const Game& game, SolverOptions options, ProgressCallback progres
     }
     if (options_.use_tt_symmetry && !options_.use_transposition_table) {
         throw std::invalid_argument("TT symmetry requires the transposition table to be enabled");
+    }
+    options_.validateLossTt();
+    if (options_.loss_tt_unbounded) {
+        loss_tables_ = parent ? parent->loss_tables_ : std::make_shared<LossTables>();
+    } else if (options_.loss_tt_mib) {
+        loss_slots_per_phase_ = (options_.loss_tt_mib << 20) / (2 * sizeof(std::atomic<std::uint64_t>));
     }
     if (options_.rzone_active_pruning && options_.rzone_mode != RZoneMode::Lookup) {
         throw std::invalid_argument("RZone active pruning requires lookup mode");
@@ -160,6 +181,9 @@ SearchResult Solver::solve(Phase initial_phase)
     if (solve_started_) throw std::logic_error("a Solver instance can only solve once");
     // Allocate before the first node, after any batch handoff or snapshot load.
     const auto setup_start = std::chrono::steady_clock::now();
+    if (loss_slots_per_phase_) {
+        loss_slots_ = std::make_unique<std::atomic<std::uint64_t>[]>(2 * loss_slots_per_phase_);
+    }
     rzone_table_.prepareNTuple();
     solve_started_ = true;
     statistics_ = {};
@@ -369,13 +393,59 @@ double Solver::selectedSlideActionValue(Board board, Direction direction) const
     throw std::logic_error("symmetry TT restored an illegal Player slide witness");
 }
 
+std::atomic<std::uint64_t>& Solver::lossSlot(Phase phase, std::uint64_t key)
+{
+    auto& slots = parallel_parent_ ? parallel_parent_->loss_slots_ : loss_slots_;
+    const auto offset = phase == Phase::Player ? 0 : loss_slots_per_phase_;
+    return slots[offset + (mixTableHash(key) & (loss_slots_per_phase_ - 1))];
+}
+
+bool Solver::lookupLoss(std::uint64_t key, TraceNode& trace)
+{
+    if (loss_tables_) {
+        const auto& table = trace.phase == Phase::Player ? loss_tables_->player : loss_tables_->environment;
+        if (!table.find(key)) return false;
+    } else {
+        // Zero denotes an empty slot. Each slot publishes the entire key, so
+        // concurrent replacement can only cause a miss.
+        if (!loss_slots_per_phase_ || !key ||
+            lossSlot(trace.phase, key).load(std::memory_order_relaxed) != key) return false;
+    }
+    if (trace.phase == Phase::Player) ++statistics_.player_loss_tt_hits;
+    else ++statistics_.environment_loss_tt_hits;
+    trace.outcome = Outcome::Loss;
+    trace.terminal_reason = TerminalReason::TranspositionTable;
+    trace.solved_by = SolvedBy::TranspositionTable;
+    trace.tt_hit = true;
+    trace.tt_key = key;
+    return true;
+}
+
+void Solver::storeLoss(Board board, const TraceNode& trace)
+{
+    if (!options_.lossTtEnabled() || trace.outcome != Outcome::Loss) return;
+    const auto key = transpositionKey(board).board.raw;
+    if (loss_tables_) {
+        auto& table = trace.phase == Phase::Player ? loss_tables_->player : loss_tables_->environment;
+        auto& cursor = trace.phase == Phase::Player ? player_loss_cursor_ : environment_loss_cursor_;
+        if (!table.insert(cursor, key).second) return;
+    } else {
+        if (!key) return;
+        const auto old = lossSlot(trace.phase, key).exchange(key, std::memory_order_relaxed);
+        if (old == key) return;
+        if (old) ++statistics_.loss_tt_replacements;
+    }
+    if (trace.phase == Phase::Player) ++statistics_.player_loss_tt_stores;
+    else ++statistics_.environment_loss_tt_stores;
+}
+
 bool Solver::lookupPlayerTransposition(Board board, TraceNode& trace)
 {
     if (!options_.use_transposition_table) return false;
     const CanonicalBoard key = transpositionKey(board);
     const auto& table = parallel_parent_ ? parallel_parent_->player_tt_ : player_tt_;
     const auto* found = table.find(key.board.raw, &player_cursor_);
-    if (!found) return false;
+    if (!found) return lookupLoss(key.board.raw, trace);
 
     const TranspositionEntry& entry = *found;
     if (entry.outcome != Outcome::Win) {
@@ -414,7 +484,7 @@ bool Solver::lookupEnvironmentTransposition(Board afterstate, TraceNode& trace)
     const CanonicalBoard key = transpositionKey(afterstate);
     const auto& table = parallel_parent_ ? parallel_parent_->environment_tt_ : environment_tt_;
     const auto* found = table.find(key.board.raw, &environment_cursor_);
-    if (!found) return false;
+    if (!found) return lookupLoss(key.board.raw, trace);
 
     const TranspositionEntry& entry = *found;
     if (entry.outcome != Outcome::Win) {
@@ -444,7 +514,8 @@ bool Solver::lookupEnvironmentTransposition(Board afterstate, TraceNode& trace)
 
 void Solver::storePlayerTransposition(Board board, const TraceNode& trace)
 {
-    if (!options_.use_transposition_table || trace.outcome != Outcome::Win) return;
+    if (!options_.use_transposition_table) return;
+    if (trace.outcome != Outcome::Win) return storeLoss(board, trace);
     const CanonicalBoard key = transpositionKey(board);
     TranspositionEntry entry;
     entry.outcome = trace.outcome;
@@ -463,7 +534,8 @@ void Solver::storePlayerTransposition(Board board, const TraceNode& trace)
 
 void Solver::storeEnvironmentTransposition(Board afterstate, const TraceNode& trace)
 {
-    if (!options_.use_transposition_table || trace.outcome != Outcome::Win) return;
+    if (!options_.use_transposition_table) return;
+    if (trace.outcome != Outcome::Win) return storeLoss(afterstate, trace);
     const CanonicalBoard key = transpositionKey(afterstate);
     TranspositionEntry entry;
     entry.outcome = trace.outcome;
@@ -860,6 +932,8 @@ void Solver::collectWorkerStatistics(const SearchStatistics& worker)
         &S::player_nodes, &S::environment_nodes, &S::player_actions, &S::placement_actions,
         &S::node_limit_cutoffs, &S::tt_lookups, &S::tt_key_comparisons, &S::tt_cas_retries,
         &S::player_tt_hits, &S::environment_tt_hits, &S::player_tt_stores, &S::environment_tt_stores,
+        &S::player_loss_tt_hits, &S::environment_loss_tt_hits, &S::player_loss_tt_stores,
+        &S::environment_loss_tt_stores, &S::loss_tt_replacements,
         &S::player_tt_symmetry_hits, &S::environment_tt_symmetry_hits,
         &S::player_persistent_tt_hits, &S::environment_persistent_tt_hits, &S::base_value_evaluations
     }) {

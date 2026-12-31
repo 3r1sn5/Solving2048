@@ -86,8 +86,11 @@ python3 solver/tools/run_rzone_baseline.py --trimming \
 
 ## Defaults and configuration
 
-The solver always stores the complete search history as compact in-memory
-records. Completed descendants are released as `TraceNode` objects; their
+By default the solver stores the complete search history as compact in-memory
+records. Use `--search-only` for single-opening experiments that skip trace
+storage and SGF, TT and RZone snapshot output.
+
+In proof runs, the solver releases completed `TraceNode` objects. Their
 metadata, action order, and parent/child relationships remain in fixed-size
 blocks. Optional fields occupy space only when present. Record offsets and
 links are 64-bit, including for unlimited searches. No environment variable or
@@ -271,17 +274,57 @@ solver/solver2048 --winning-tile 8 --node-limit 0 --tt --tt-symmetry \
   --tt-file solver/tt/target8-symmetry.tt
 ```
 
-The TT uses separate Player and Environment maps keyed by the raw 64-bit board.
-Like RZone, it stores only proven `WIN` results derived upward from winning
-terminals. `LOSS` and node-limit `UNKNOWN` still propagate through the search
-but are never cached. TT hits are emitted to SGF as exact Win reference leaves
+The proof TT uses separate Player and Environment maps keyed by the raw or
+canonical 64-bit board. Like RZone, it stores only proven `WIN` results derived
+upward from winning terminals. Node-limit `UNKNOWN` results are never cached.
+TT hits are emitted to SGF as exact Win reference leaves
 pointing back to the first trace node that proved that state, or to a persistent
 `(phase, key)` when loaded from disk. Set `use_transposition_table=false` and
 `use_tt_symmetry=false` in a separate cfg, or use `--no-tt`, to restore the
 path-expanded baseline; `--no-tt` also disables persistent load/save.
 
-The lookup order is winning terminal, RZone, exact TT, node limit, then
-expansion. Thus an already-proven entry remains usable even when the node
+### Search-only Loss TT
+
+The optional Loss TT caches proven `LOSS` states for one search. It defaults
+to off and requires `--search-only` and an enabled TT. The SGF format, proof
+checker and Win-only snapshots remain unchanged.
+
+With the 4x6 model installed, run these commands from the repository root
+to compare the same opening and node budget.
+
+```bash
+solver/solver2048 --config solver/solver.cfg.example --search-only --winning-tile 256 --node-limit 1000000
+solver/solver2048 --config solver/solver.cfg.example --search-only --winning-tile 256 --node-limit 1000000 --loss-tt
+solver/solver2048 --config solver/solver.cfg.example --search-only --winning-tile 256 --node-limit 1000000 --loss-tt-unbounded
+```
+
+`--loss-tt` allocates 64 MiB total. Use `--loss-tt-mib N` instead to enable
+the cache with a positive power of two in MiB. All workers share the same
+allocation, split equally between Player and Environment. Each direct-mapped
+slot holds a full board key using the same symmetry setting as the proof TT.
+Collisions replace the previous key. Zero denotes an empty slot in bounded mode.
+
+`--loss-tt-unbounded` keeps all distinct proven losses for the current search.
+Each phase has its own append-only hash table shared by all workers. Full board
+keys use the configured TT symmetry. Different keys in one bucket coexist.
+The bucket count is fixed, and memory grows with the number of entries until
+the search finishes or available memory runs out. Use this flag alone without
+`--loss-tt` or `--loss-tt-mib`. Loss entries are never saved to disk.
+
+The solver records a Player loss when there are no legal slides or every legal
+slide loses. At an Environment node, one placement that forces a Player loss
+suffices.
+
+The regular TT hit and entry counts still describe Wins only. Loss hits and
+stores are reported separately by phase. In bounded mode subtract replacements
+from stores to get the occupied slot count. In unbounded mode each new key
+counts once within its phase, and replacements remain zero.
+Compare DFS times on the same completed subproblem to measure speedup.
+
+### Lookup order and persistence
+
+The lookup order is winning terminal, RZone, exact Win TT, optional Loss TT,
+node limit, then expansion. An already-proven entry remains usable even when the node
 budget has just been exhausted. `player_nodes` and
 `environment_nodes` count every node entered by DFS, including terminal, TT,
 RZone, and node-limit leaves. A sibling resolved by parent-level active pruning
@@ -559,8 +602,8 @@ and rejects a recount that disagrees with the original all-Win/missing-parent
 totals. It accepts the complete tree layout emitted by `SgfWriter`; it does not
 replay moves or independently verify the proof.
 
-This first version stores only Player-view Win proofs. Exact TT remains the
-fallback for Loss results and Win states whose RZone derivation stops. RZone
+RZone stores only Player-view Win proofs. The exact Win TT can cover states
+whose RZone derivation stops. RZone
 certificates can be loaded, extended, and atomically saved as a `.rz` snapshot.
 SGF binds the child-first record prefix used by its solve, so another opening
 may append certificates without invalidating the older SGF.

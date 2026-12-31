@@ -130,6 +130,12 @@ struct SearchStatistics {
     std::uint64_t environment_tt_hits = 0;
     std::uint64_t player_tt_stores = 0;
     std::uint64_t environment_tt_stores = 0;
+    // Separate from the Win-only TT and its snapshot counts.
+    std::uint64_t player_loss_tt_hits = 0;
+    std::uint64_t environment_loss_tt_hits = 0;
+    std::uint64_t player_loss_tt_stores = 0;
+    std::uint64_t environment_loss_tt_stores = 0;
+    std::uint64_t loss_tt_replacements = 0;
     std::uint64_t player_tt_symmetry_hits = 0;
     std::uint64_t environment_tt_symmetry_hits = 0;
     std::uint64_t player_persistent_tt_hits = 0;
@@ -154,6 +160,9 @@ struct SearchStatistics {
     std::uint64_t combinedNodes() const { return player_nodes + environment_nodes; }
     std::uint64_t ttHits() const { return player_tt_hits + environment_tt_hits; }
     std::uint64_t ttStores() const { return player_tt_stores + environment_tt_stores; }
+    std::uint64_t lossTtHits() const { return player_loss_tt_hits + environment_loss_tt_hits; }
+    std::uint64_t lossTtStores() const { return player_loss_tt_stores + environment_loss_tt_stores; }
+    std::uint64_t lossTtEntries() const { return lossTtStores() - loss_tt_replacements; }
     std::uint64_t ttSymmetryHits() const {
         return player_tt_symmetry_hits + environment_tt_symmetry_hits;
     }
@@ -188,6 +197,12 @@ struct SolverOptions {
     // Experimental. Parallel calls to the supplied Game must be thread-safe.
     unsigned first_and_workers = 1;
     bool search_only = false;
+    // Bounded and append-only Loss tables are mutually exclusive.
+    std::uint64_t loss_tt_mib = 0;
+    bool loss_tt_unbounded = false;
+
+    bool lossTtEnabled() const { return loss_tt_unbounded || loss_tt_mib != 0; }
+    void validateLossTt() const;
 };
 
 struct SearchResult {
@@ -261,6 +276,9 @@ private:
     void visitedNode(Phase phase);
     bool lookupPlayerTransposition(Board board, TraceNode& trace);
     bool lookupEnvironmentTransposition(Board afterstate, TraceNode& trace);
+    std::atomic<std::uint64_t>& lossSlot(Phase phase, std::uint64_t key);
+    bool lookupLoss(std::uint64_t key, TraceNode& trace);
+    void storeLoss(Board board, const TraceNode& trace);
     bool lookupRZone(Board board, Phase phase, TraceNode& trace);
     void resolveRZoneMatch(
         Phase phase, const RZoneMatch& match, TraceNode& trace);
@@ -300,6 +318,14 @@ private:
     using TT = AppendTable<std::uint64_t, TranspositionEntry>;
     TT player_tt_, environment_tt_;
     TT::Cursor player_cursor_, environment_cursor_;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> loss_slots_;
+    std::size_t loss_slots_per_phase_ = 0;
+    // Membership alone proves Loss. Workers share the tables, with private cursors.
+    struct LossMarker {};
+    using LossTT = AppendTable<std::uint64_t, LossMarker>;
+    struct LossTables { LossTT player, environment; };
+    std::shared_ptr<LossTables> loss_tables_;
+    LossTT::Cursor player_loss_cursor_, environment_loss_cursor_;
     // Workers borrow the owner's tables for the duration of the split.
     Solver* parallel_parent_ = nullptr;
     std::atomic<std::uint64_t> budget_visits_{0};

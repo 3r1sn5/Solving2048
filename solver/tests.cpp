@@ -1379,6 +1379,155 @@ void testLossOutcomesAreNotCached()
     checkTraceIdsAreDfsDiscoveryOrder(*cached.root);
 }
 
+SolverOptions lossTableOptions(bool unbounded)
+{
+    SolverOptions options{8, 0, 0, true};
+    options.loss_tt_unbounded = unbounded;
+    options.loss_tt_mib = unbounded ? 0 : 1;
+    options.search_only = true;
+    return options;
+}
+
+void checkSearchOnlyLossTable(bool unbounded)
+{
+    auto game = environmentTranspositionGame();
+    auto options = lossTableOptions(unbounded);
+    options.search_only = false;
+    checkThrows([&] { Solver solver(game, options); }, "Loss TT must not bypass SGF proof replay");
+    options.search_only = true;
+    options.use_transposition_table = false;
+    checkThrows([&] { Solver solver(game, options); }, "Loss TT requires TT");
+    options.use_transposition_table = true;
+    options.loss_tt_mib = unbounded ? 1 : 3;
+    checkThrows([&] { Solver solver(game, options); }, "invalid Loss TT size or conflicting modes accepted");
+    options = lossTableOptions(unbounded);
+    auto result = Solver(game, options).solve();
+    check(result.outcome == Outcome::Win && result.root_action == Direction::Down &&
+              game.placement_calls[10] == 1 && result.statistics.environment_loss_tt_hits == 1,
+          "Environment Loss hit must skip the losing branch and keep the winning slide");
+    check(result.statistics.player_loss_tt_stores == 1 &&
+              result.statistics.environment_loss_tt_stores == 1 &&
+              result.statistics.ttStores() == 1 && result.statistics.ttHits() == 0,
+          "losses must stay separate from Win TT counts");
+
+    // The first placement is cut off. Neither that Unknown nor its parents
+    // may become Loss entries when the same afterstate is encountered again.
+    game = environmentTranspositionGame();
+    game.slides[1].pop_back();
+    options.node_limit = 2;
+    result = Solver(game, options).solve();
+    check(result.outcome == Outcome::Unknown && result.statistics.node_limit_cutoffs == 2 &&
+              !result.statistics.lossTtHits() && !result.statistics.lossTtStores(),
+          "node-limit Unknown was reused as a Loss");
+    options.node_limit = 3;
+    result = Solver(game, options).solve();
+    check(result.outcome == Outcome::Loss && result.statistics.environment_loss_tt_hits == 1 &&
+              !result.statistics.node_limit_cutoffs && result.statistics.player_loss_tt_stores == 2,
+          "a proven Loss must remain available before the budget check");
+}
+
+void testSearchOnlyLossTable()
+{
+    checkSearchOnlyLossTable(false);
+    checkSearchOnlyLossTable(true);
+}
+
+void checkLossTableKeys(SolverOptions options)
+{
+    const auto source = asymmetricBoard();
+    const auto rotated = solver2048::transformBoard(source, 1);
+    for (bool symmetry : {false, true}) {
+        FakeGame game;
+        game.slides[1] = {slide(Direction::Up, 10), slide(Direction::Right, 11),
+                          slide(Direction::Down, source.raw)};
+        game.values = {{10, 3}, {11, 2}, {source.raw, 1}};
+        game.placements[10] = {placement(0, 2, source.raw)};
+        game.placements[11] = {placement(0, 2, rotated.raw)};
+        // The same key loses as Player but wins as Environment.
+        game.placements[source.raw] = {placement(0, 4, 20)};
+        game.winning_states.insert(20);
+        options.use_tt_symmetry = symmetry;
+        const auto result = Solver(game, options).solve();
+        check(result.outcome == Outcome::Win && result.root_action == Direction::Down &&
+                  result.statistics.player_loss_tt_hits == (symmetry ? 1u : 0u) &&
+                  game.slide_calls[rotated.raw] == (symmetry ? 0u : 1u),
+              "Loss TT must honor both phase and configured D4 symmetry");
+    }
+}
+
+void testLossTableKeys()
+{
+    checkLossTableKeys(lossTableOptions(false));
+    checkLossTableKeys(lossTableOptions(true));
+}
+
+void testLossTableCollisions()
+{
+    // These two keys share a bucket in both the 1 MiB cache and the
+    // append-only table. Check the fixture without searching for keys at runtime.
+    constexpr std::uint64_t first = 235, second = 779;
+    constexpr auto mask = (1u << 23) - 1;
+    check((solver2048::mixTableHash(first) & mask) == (solver2048::mixTableHash(second) & mask),
+          "Loss TT collision fixture needs updating");
+
+    FakeGame game;
+    game.slides[1] = {slide(Direction::Up, first), slide(Direction::Right, second),
+                      slide(Direction::Down, first), slide(Direction::Left, second)};
+    game.values = {{first, 1}, {second, 1}};
+    game.placements[first] = {placement(0, 2, 20)};
+    game.placements[second] = {placement(0, 2, 21)};
+    game.winning_states.insert(21);
+    for (bool unbounded : {false, true}) {
+        auto result = Solver(game, lossTableOptions(unbounded)).solve();
+        check(result.outcome == Outcome::Win && result.root_action == Direction::Right &&
+                  !result.statistics.lossTtHits(), "a hash collision must not prove a Loss");
+    }
+
+    game.winning_states.clear();
+    auto bounded = Solver(game, lossTableOptions(false)).solve();
+    check(bounded.outcome == Outcome::Loss && bounded.statistics.loss_tt_replacements == 3 &&
+              bounded.statistics.environment_loss_tt_hits == 0 && bounded.statistics.lossTtEntries() == 4,
+          "alternating collisions must replace the bounded slot");
+    game.placement_calls.clear();
+    auto unbounded = Solver(game, lossTableOptions(true)).solve();
+    check(unbounded.outcome == Outcome::Loss && unbounded.statistics.environment_loss_tt_hits == 2 &&
+              unbounded.statistics.environment_loss_tt_stores == 2 &&
+              unbounded.statistics.player_loss_tt_stores == 3 &&
+              unbounded.statistics.loss_tt_replacements == 0 && unbounded.statistics.lossTtEntries() == 5 &&
+              game.placement_calls[first] == 1 && game.placement_calls[second] == 1,
+          "unbounded Loss TT must retain both colliding keys without evictions");
+}
+
+void testParallelLossTable()
+{
+    // A read-only game lets both workers race to prove the same losing reply.
+    class SharedGame final : public Game {
+    public:
+        Board fixedOpening() const override { return board(1); }
+        bool hasWinningTile(Board b, unsigned) const override { return b.raw == 99; }
+        std::vector<SlideResult> legalSlides(Board b) const override {
+            if (b.raw == 20) return {};
+            return {slide(Direction::Up, 10), slide(Direction::Right, 10), slide(Direction::Down, 99)};
+        }
+        std::vector<PlacementResult> legalPlacements(Board b) const override {
+            if (b.raw == 1) return {placement(0, 2, 2), placement(0, 4, 3)};
+            return {placement(1, 2, 20)};
+        }
+        double evaluateAfterstate(Board) const override { return 0; }
+        std::array<unsigned, 16> tileValues(Board) const override { return {}; }
+    } game;
+    for (bool unbounded : {false, true}) {
+        auto options = lossTableOptions(unbounded);
+        options.first_and_workers = 2;
+        const auto result = Solver(game, options).solve(Phase::Environment);
+        check(result.outcome == Outcome::Win && result.statistics.first_and_tasks_started == 2 &&
+                  result.statistics.environment_loss_tt_hits >= 2 &&
+                  result.statistics.environment_loss_tt_stores == 1 &&
+                  result.statistics.player_loss_tt_stores == 1,
+              "parallel Loss TT must share both phases and aggregate worker statistics");
+    }
+}
+
 void testUnknownOutcomesAreNotCached()
 {
     FakeGame game;
@@ -4009,7 +4158,11 @@ int main()
          testEnvironmentSymmetryWinTranspositionHit},
         {"no-cache repeated state expansion", testNoCacheExpandsRepeatedStates},
         {"Player transposition-table hit", testPlayerTranspositionHit},
-        {"Loss outcomes are not cached", testLossOutcomesAreNotCached},
+        {"proof TT excludes losses", testLossOutcomesAreNotCached},
+        {"search-only Loss TT and budget cutoffs", testSearchOnlyLossTable},
+        {"Loss TT phase and symmetry", testLossTableKeys},
+        {"bounded and unbounded Loss TT collisions", testLossTableCollisions},
+        {"parallel Loss TT sharing", testParallelLossTable},
         {"Unknown outcomes are not cached", testUnknownOutcomesAreNotCached},
         {"combined node-limit Unknown semantics", testNodeLimitReturnsUnknownForEveryAttemptedChild},
         {"persistent RZone round trip and max-cell indexing",
